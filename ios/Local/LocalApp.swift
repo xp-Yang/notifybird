@@ -213,6 +213,7 @@ struct NotifyBirdApp: App {
     @AppStorage("theme") private var theme = "system"
     @StateObject private var store = LocalStore()
     @StateObject private var security = InboxSecurity()
+    @State private var trialReply: InboxTrial.Reply?
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
@@ -221,7 +222,7 @@ struct NotifyBirdApp: App {
                     UnlockInbox()
                 } else if !store.ready && !store.scanError {
                     ProgressView()
-                } else if !store.data.intake.hasCollected {
+                } else if store.data.intake.verifiedAt == nil {
                     NavigationStack { CaptureGuide(firstRun: true) }
                 } else {
                     TabView(selection: $store.tab) {
@@ -254,6 +255,17 @@ struct NotifyBirdApp: App {
             }
             .task(id: phase == .active && !security.locked) {
                 if phase == .active && !security.locked { await store.receiveArchiveIfRequested() }
+            }
+            .onOpenURL { url in
+                if let reply = InboxTrial.Reply(url) { trialReply = reply }
+            }
+            .task(id: phase == .active && !security.locked ? trialReply : nil) {
+                guard phase == .active, !security.locked, let reply = trialReply else { return }
+                do {
+                    try await store.library.receiveTrialReply(reply)
+                    await store.load()
+                } catch { store.issue = LocalStore.message(error) }
+                if trialReply == reply { trialReply = nil }
             }
             .onReceive(NotificationCenter.default.publisher(for: .localNoticeSaved)) { _ in
                 if phase == .active && !security.locked { Task { await store.load(scan: false) } }

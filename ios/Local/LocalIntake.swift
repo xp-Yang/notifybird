@@ -1,20 +1,49 @@
 import Foundation
 import Darwin
 
-// The receipt is independent of today's counts and of individual message retention.
-// Optional so logs from installations predating the first-run guide still decode.
+// The shared shortcut consumes notification properties, not URL text. Bind the
+// run to a one-time success callback AND a new, empty notification envelope.
+struct InboxTrial: Codable, Equatable {
+    static let shortcut = "知更鸟-聆听"
+    let id: UUID
+    let issued: Date
+    var completed: Date?
+    var interrupted = false
+    func valid(at date: Date) -> Bool { (0..<300).contains(date.timeIntervalSince(issued)) }
+
+    struct Reply: Equatable {
+        let id: UUID
+        let success: Bool
+        init?(_ url: URL) {
+            guard url.scheme == "notifybird-inbox", let host = url.host,
+                  ["done", "cancel", "error"].contains(host), url.pathComponents.count == 2,
+                  let id = UUID(uuidString: url.lastPathComponent) else { return nil }
+            self.id = id
+            success = host == "done"
+        }
+    }
+    var runURL: URL {
+        var url = URLComponents(string: "shortcuts://x-callback-url/run-shortcut")!
+        url.queryItems = [URLQueryItem(name: "name", value: Self.shortcut),
+                          URLQueryItem(name: "x-success", value: "notifybird-inbox://done/\(id)"),
+                          URLQueryItem(name: "x-cancel", value: "notifybird-inbox://cancel/\(id)"),
+                          URLQueryItem(name: "x-error", value: "notifybird-inbox://error/\(id)")]
+        return url.url!
+    }
+}
+
 struct IntakeLog: Equatable, Codable {
     var day: Int?
     var files = 0, actions = 0
     var processed: Int { files + actions }
     var probe: ProbeResult?
-    private var firstCapture: Bool?
-    var hasCollected: Bool { firstCapture == true }
-
-    mutating func recordCapture() { firstCapture = true }
+    // Older logs have neither field. Counts and previously collected messages
+    // cannot attest to the new shortcut's access to the renamed folder.
+    var pendingTrial: InboxTrial?
+    var verifiedAt: Date?
 
     mutating func prune(_ now: Date) {
-        if processed > 0 { recordCapture() }
+        if pendingTrial?.valid(at: now) == false { pendingTrial = nil }
         let today = InboxDay.number(now)
         if day != today { files = 0; actions = 0; day = today }
         // Only anonymous diagnostics have a fixed lifetime. This never
@@ -29,7 +58,6 @@ struct IntakeLog: Equatable, Codable {
         case .file: files += 1
         case .shortcut: actions += 1
         }
-        recordCapture()
     }
 }
 
@@ -80,7 +108,7 @@ enum DropError: Error, Equatable {
         case .invalidJSON: return "JSON 格式或事件字段不符合 v1 规范"
         case .template: return "请替换占位符，使用模板时勿重复加结束标记"
         case .oversized: return "文件超过 140 KB，或字段超出长度限制"
-        case .expired: return "通知超出所选保留期限，文件仍在待导入目录。可在设置中延长保留期限后重试。"
+        case .expired: return "通知超出所选保留期限，文件仍在 notify-bird-inbox。可在设置中延长保留期限后重试。"
         case .future: return "时间异常，请检查设备时钟"
         case .conflict: return "事件标识重复但内容不同，原记录未覆盖。请检查来源的事件编号。"
         case .storage: return "读写失败，请检查权限、解锁状态和剩余空间"
@@ -99,8 +127,19 @@ struct LocalDrop {
         return nil
     }
     let folder: URL
-    static var directory: URL { URL.documentsDirectory.appendingPathComponent("待导入", isDirectory: true) }
-    static func open() throws -> LocalDrop { LocalDrop(folder: try LocalVault.folder(directory)) }
+    static let folderName = "notify-bird-inbox"
+    static var directory: URL { URL.documentsDirectory.appendingPathComponent(folderName, isDirectory: true) }
+    static func open(documents: URL = .documentsDirectory) throws -> LocalDrop {
+        let target = documents.appendingPathComponent(folderName, isDirectory: true)
+        let legacy = documents.appendingPathComponent("待导入", isDirectory: true)
+        let fm = FileManager.default
+        // Rename in place on upgrade; never merge, overwrite, or follow a link.
+        if !fm.fileExists(atPath: target.path),
+           (try? fm.attributesOfItem(atPath: legacy.path)[.type] as? FileAttributeType) == .typeDirectory {
+            try fm.moveItem(at: legacy, to: target)
+        }
+        return LocalDrop(folder: try LocalVault.folder(target))
+    }
     struct Problem: Equatable, Identifiable {
         let name: String
         let reason: DropError
@@ -115,7 +154,8 @@ struct LocalDrop {
         var problems = [Problem]()
         var failed: Int { problems.count }
         var total: Int { imported + duplicate + failed + probes }
-        var retryable: Bool { problems.contains { $0.reason.retryable } }
+        var waitingForTrial = false
+        var retryable: Bool { waitingForTrial || problems.contains { $0.reason.retryable } }
     }
     private func candidates() throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
@@ -302,8 +342,65 @@ struct LocalDrop {
         }
         return result
     }
+    func beginTrial(in vault: LocalVault, now: Date = .now) throws -> InboxTrial {
+        let request = InboxTrial(id: UUID(), issued: now)
+        return try vault.transaction {
+            var log = try vault.intake()
+            log.pendingTrial = request
+            try vault.save(log)
+            return request
+        }
+    }
+
+    // Without a notification, the shared action can only supply four empty
+    // fields followed by '#'. Never infer success from an arbitrary TXT file,
+    // an ordinary delivery, a callback alone or an existing empty envelope.
+    private func isTrialOutput(_ url: URL, for request: InboxTrial, at now: Date) -> Bool {
+        guard url.lastPathComponent.matches(#"^notify-bird---[0-9]{13}\.txt$"#),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let created = attrs[.creationDate] as? Date, let modified = attrs[.modificationDate] as? Date,
+              created >= request.issued, modified >= request.issued,
+              max(created, modified) <= (request.completed ?? now),
+              (attrs[.size] as? NSNumber)?.intValue == 5 else { return false }
+        return (try? read(url)) == Data("\n\n\n\n#".utf8)
+    }
+
+    private func consume(_ url: URL, request: InboxTrial, in vault: LocalVault, at now: Date) throws -> Bool {
+        guard let stamp = fingerprint(url) else { return false }
+        return try coordinate(url) { target in
+            guard target.lastPathComponent == url.lastPathComponent,
+                  fingerprint(target) == stamp, isTrialOutput(target, for: request, at: now) else { return false }
+            return try vault.transaction {
+                var log = try vault.intake()
+                guard log.pendingTrial == request, request.valid(at: now), request.completed != nil,
+                      !request.interrupted, fingerprint(target) == stamp else { return false }
+                log.pendingTrial = nil
+                log.verifiedAt = now
+                try vault.save(log)
+                // A cleanup failure rolls back the receipt. Never recursively delete.
+                guard unlink(target.path) == 0 else { throw DropError.cleanup }
+                return true
+            }
+        }
+    }
+
     func collect(into vault: LocalVault, now: Date = .now) throws -> Outcome {
-        try collect(candidates(), into: vault, now: now)
+        var urls = try candidates()
+        var waiting = false
+        if let request = try vault.intake().pendingTrial, request.valid(at: now), !request.interrupted {
+            let trials = urls.filter { isTrialOutput($0, for: request, at: now) }
+            if trials.count == 1, let file = trials.first {
+                // The file and callback can arrive in either order.
+                if request.completed != nil { waiting = try !consume(file, request: request, in: vault, at: now) }
+                urls.removeAll { $0 == file }
+            } else {
+                waiting = request.completed != nil && trials.isEmpty
+            }
+        }
+        var result = try collect(urls, into: vault, now: now)
+        result.waitingForTrial = waiting
+        return result
     }
 }
 

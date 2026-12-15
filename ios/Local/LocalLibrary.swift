@@ -66,6 +66,18 @@ actor LocalLibrary {
         database = value
         return value
     }
+    func beginInboxTrial() throws -> InboxTrial { try drop().beginTrial(in: vault()) }
+    func receiveTrialReply(_ reply: InboxTrial.Reply, now: Date = .now) throws {
+        let db = try vault()
+        try db.transaction {
+            var log = try db.intake()
+            guard var request = log.pendingTrial, request.id == reply.id,
+                  request.valid(at: now), request.completed == nil, !request.interrupted else { return }
+            if reply.success { request.completed = now } else { request.interrupted = true }
+            log.pendingTrial = request
+            try db.save(log)
+        }
+    }
     func hasPendingFiles() throws -> Bool { try drop().hasCandidates() }
     func selfCheck(count: Int = 1) throws {
         try drop().selfCheck(into: vault(), count: count)

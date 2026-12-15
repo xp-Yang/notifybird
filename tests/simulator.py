@@ -42,7 +42,7 @@ def exercise(device, app):
             sim('io', device, 'screenshot', str(Path(os.environ['NOTIFYBIRD_QA_DIR']) / (name + '.png')))
     sim('install', device, str(app))
     data = Path(sim('get_app_container', device, BUNDLE, 'data'))
-    drop = data / 'Documents/待导入'
+    drop = data / 'Documents/notify-bird-inbox'
     db = data / 'Library/Application Support/LocalInbox/inbox-v3.sqlite3'
     def count():
         with sqlite3.connect(db.as_uri() + '?mode=ro', uri=True) as conn:
@@ -75,7 +75,7 @@ def exercise(device, app):
     wait_for(lambda: len(list(drop.iterdir())) == 1)
     assert count() == len(events)+1 and unrelated.read_text()=='ignore'
     print('PASS: 100 cold-start samples verified and removed; user inbox contains only regular test messages')
-    screenshot('groups')
+    screenshot('before-authorization')
     print('PASS: after force termination, cold launch imports TXT and JSON exactly once')
     stop()
     retry, partial = drop/'知更鸟-另一个文件名.json', drop/'知更鸟-写入中.txt'
@@ -185,15 +185,16 @@ def main():
         app=Path(temp)/'Build/Products/Debug-iphonesimulator'/f'{NAME}.app'
         info=plistlib.loads((app/'Info.plist').read_bytes())
         assert info['CFBundleIdentifier']==BUNDLE and info['UIFileSharingEnabled'] and info['LSSupportsOpeningDocumentsInPlace']
-        assert not any(k in info for k in ['CFBundleURLTypes','UIBackgroundModes'])
+        assert 'UIBackgroundModes' not in info
+        assert info['CFBundleURLTypes'] == [{'CFBundleURLSchemes': ['notifybird-inbox']}]
         assert info['NSAppTransportSecurity']['NSAllowsArbitraryLoads'] and info['NSLocalNetworkUsageDescription']
         assert info['CFBundleDisplayName']==info['CFBundleName']=='知更鸟'
-        assert info['CFBundleShortVersionString']=='1.2.11' and info['CFBundleVersion']=='11' and info['NSFaceIDUsageDescription']
+        assert info['CFBundleShortVersionString']=='1.2.13' and info['CFBundleVersion']=='13' and info['NSFaceIDUsageDescription']
         assert not any(app.glob('*.shortcut'))
-        share_url = b'https://www.icloud.com/shortcuts/dbe45f997cee449bb742e6cdbc8fd490'
+        share_url = b'https://www.icloud.com/shortcuts/5f3424a05c90479bb994a03b237719f1'
         assert any(share_url in binary.read_bytes() for binary in (app/NAME, app/(NAME+'.debug.dylib')) if binary.is_file())
         assert b'SaveLocalNotice' in (app/'Metadata.appintents/extract.actionsdata').read_bytes()
-        print('PASS: 知更鸟 1.2.11, direct iCloud link, no bundled shortcut and intent')
+        print('PASS: 知更鸟 1.2.13, direct iCloud link, no bundled shortcut and intent')
         runtimes=json.loads(sim('list','runtimes','-j'))['runtimes']
         choices=[r for r in runtimes if r['isAvailable'] and '.iOS-' in r['identifier'] and int(r['version'].split('.')[0])>=17]
         if not choices:

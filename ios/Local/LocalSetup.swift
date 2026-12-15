@@ -68,38 +68,35 @@ struct PrivacyControls: View {
 struct CaptureGuide: View {
     @EnvironmentObject private var store: LocalStore
     var firstRun = false
-    private static let shortcut = URL(string: "https://www.icloud.com/shortcuts/dbe45f997cee449bb742e6cdbc8fd490")!
-    private static let editor = URL(string: "shortcuts://open-shortcut?name=知更鸟")!
+    @Environment(\.openURL) private var openURL
+    @State private var launching = false
+    @State private var launchFailed = false
+    private static let editor = URL(string: "shortcuts://open-shortcut?name=\(InboxTrial.shortcut)")!
+
+    private static let shareURL = URL(string: "https://www.icloud.com/shortcuts/5f3424a05c90479bb994a03b237719f1")!
 
     var body: some View {
         List {
             Section {
-                Link(destination: Self.shortcut) {
-                    Text("添加「知更鸟」快捷指令")
+                Link(destination: Self.shareURL) {
+                    Text("添加「知更鸟-聆听」快捷指令")
                         .font(.headline).frame(maxWidth: .infinity, minHeight: 36)
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("setup.addShortcut")
             } header: { Text("1 · 添加快捷指令") }
-              footer: {
-                if firstRun {
-                    Text("首次使用需完成配置。收到第一条通知后，自动进入「分组」。")
-                } else {
-                    Text("在打开的页面点「添加快捷指令」。已有这条指令，无需重复添加。")
-                }
-            }
+              footer: { Text("请只启用一条收集指令。") }
 
             Section("2 · 选择要收集通知的 App") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Link("打开「知更鸟」编辑页", destination: Self.editor)
+                    Link("打开「知更鸟-聆听」编辑页", destination: Self.editor)
                         .accessibilityIdentifier("setup.editShortcut")
-                    Text("点黄框标记出的「App」添加想收集通知的应用")
+                    Text("点「App」选择应用，点「+」可继续添加。")
                     Image("NotificationTrigger")
                         .resizable().scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .accessibilityLabel("示例：点「来自」和「的通知时」之间的 App")
-                    Text("点「+」可继续添加更多应用")
-                    Text("添加完App后，确保「自动化」打开")
+                        .accessibilityLabel("示例：点通知条件中黄色方框内的 App")
+                    Text("点蓝色箭头，打开「自动化」。")
                     Image("AutomationEnabled")
                         .resizable().scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -108,13 +105,31 @@ struct CaptureGuide: View {
                 .buttonStyle(.borderless)
             }
 
-            if firstRun {
-                Section("等待第一条通知") {
-                    Text("让选中的应用收到一条普通通知。系统询问是否允许保存时，请点「允许」。")
-                    Text("回到知更鸟即可查看。没收到？下拉刷新。")
-                    if store.scanError || (store.lastImport?.failed ?? 0) > 0 {
-                        NavigationLink("收集遇到问题，查看原因") { CollectionIssues() }
-                    }
+            Section("3 · 授权文件访问") {
+                Text("系统询问是否允许访问「notify-bird-inbox」时，点「好」。")
+                Button {
+                    launching = true
+                    launchFailed = false
+                    Task { await authorize() }
+                } label: {
+                    Text(launching ? "正在打开…" : "授权文件访问")
+                        .font(.headline).frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(launching || !store.ready)
+                .accessibilityIdentifier("setup.authorize")
+
+                if launchFailed {
+                    Text("无法打开快捷指令。请确认已添加「知更鸟-聆听」，再试一次。")
+                } else if let trial = store.data.intake.pendingTrial, !launching {
+                    Text(trial.interrupted ? "授权未完成。请确认保存位置后重试。" : "尚未确认试写。请确认保存位置是 notify-bird-inbox，再点「授权文件访问」。")
+                } else if !firstRun, let verified = store.data.intake.verifiedAt {
+                    Label("上次试写成功：\(InboxDay.format(verified, "M月d日 HH:mm"))", systemImage: "checkmark.circle")
+                } else {
+                    Text("试写文件核对并删除后，自动进入「分组」。试写不代表自动化已开启。")
+                }
+                if store.scanError || (store.lastImport?.failed ?? 0) > 0 {
+                    NavigationLink("收集遇到问题，查看原因") { CollectionIssues() }
                 }
             }
 
@@ -124,5 +139,20 @@ struct CaptureGuide: View {
         }
         .refreshable { await store.load() }
         .navigationTitle("配置快捷指令").navigationBarTitleDisplayMode(.inline)
+    }
+
+    @MainActor private func authorize() async {
+        do {
+            let request = try await store.library.beginInboxTrial()
+            await store.load(scan: false)
+            guard store.ready else { launching = false; return }
+            openURL(request.runURL) { accepted in
+                launchFailed = !accepted
+                launching = false
+            }
+        } catch {
+            launching = false
+            store.issue = LocalStore.message(error)
+        }
     }
 }

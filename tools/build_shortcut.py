@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import uuid
 
-NAME = '知更鸟'
+NAME = '知更鸟-聆听'
 
 
 def action(kind, **params):
@@ -59,8 +59,8 @@ def workflow(bundle_id):
          'WFISO8601IncludeTime': False, 'WFDateFormat': 'MMddHHmmssSSS'}]}
     rename = action('setitemname', WFInput=var(ref(contents, '文本')),
                     WFName=text('notify-bird-\ufffc-\ufffc-\ufffc.txt', notification('App'), notification('Sender'), stamp))
-    folder = {'filename': '待导入', 'displayName': '待导入', 'fileLocation': {
-        'relativeSubpath': '待导入', 'WFFileLocationType': 'LocalStorage',
+    folder = {'filename': 'notify-bird-inbox', 'displayName': 'notify-bird-inbox', 'fileLocation': {
+        'relativeSubpath': 'notify-bird-inbox', 'WFFileLocationType': 'LocalStorage',
         'fileProviderDomainID': 'com.apple.FileProvider.LocalStorage', 'appContainerBundleIdentifier': bundle_id}}
     save = action('documentpicker.save', WFInput=var(ref(rename, '重新命名的项目')),
                   WFAskWhereToSave=False, WFFolder=folder)

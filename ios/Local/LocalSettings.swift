@@ -98,12 +98,20 @@ struct ManualCaptureGuide: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text(verbatim: "请手动新建快捷指令，内容如图所示。需要收集通知的App自行添加，「当前日期」变量的格式选择自定义：MMddHHmmssSSS，最后的「保存到」后面的路径为“我的iPhone->知更鸟->待导入”")
-                    .textSelection(.enabled)
                 Image("ManualShortcut")
                     .resizable().scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .accessibilityLabel("快捷指令示例：收到通知时，用文本分行写入 App、标题、发件人、正文和井号。文件名为 notify-bird-应用-发件人-当前日期.txt，保存到待导入。")
+                    .accessibilityLabel("快捷指令示例：收到通知时，用文本分行写入 App、标题、发件人、正文和井号。文件名为 notify-bird-应用-发件人-当前日期.txt，保存到 notify-bird-inbox。")
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("按图新建快捷指令，命名为「知更鸟-聆听」。")
+                    Text("在顶部选择需要收集通知的 App，打开「自动化」。")
+                    Text("「当前日期」变量的日期格式选择「自定义」，填写：MMddHHmmssSSS。")
+                    Text("将文件保存到「我的 iPhone → 知更鸟 → notify-bird-inbox」。")
+                }
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24))
                 Link(destination: URL(string: "shortcuts://")!) {
                     Text("打开快捷指令")
                         .font(.headline).frame(maxWidth: .infinity, minHeight: 36)
@@ -113,6 +121,7 @@ struct ManualCaptureGuide: View {
             }
             .padding()
         }
+        .background(Color(.systemGroupedBackground))
         .navigationTitle("手动配置").navigationBarTitleDisplayMode(.inline)
     }
 }

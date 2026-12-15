@@ -46,12 +46,17 @@ def normalized(item):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('shortcut', type=Path, help='Signed .shortcut downloaded from the iCloud share')
-    item = signed_workflow(parser.parse_args().shortcut)
+    parser.add_argument('--listen-share', action='store_true', help='Audit the shared 知更鸟-聆听 shortcut')
+    args = parser.parse_args()
+    item = signed_workflow(args.shortcut)
     save = item['WFWorkflowActions'][-1]['WFWorkflowActionParameters']
     location = save['WFFolder']['fileLocation']
     # The shared shortcut may include a machine-specific folder reference.
     # Only compare the portable local destination, not that opaque reference.
     location.pop('crossDeviceItemID', None)
-    assert location['relativeSubpath'] == '待导入'
-    assert normalized(item) == normalized(workflow(location['appContainerBundleIdentifier']))
-    print('PASS: signed shortcut, one embedded notification trigger, empty app selection and local output')
+    expected = workflow(location['appContainerBundleIdentifier'])
+    if args.listen_share:
+        expected['WFWorkflowTypes'].insert(0, 'Watch')
+    assert location['relativeSubpath'] == 'notify-bird-inbox'
+    assert normalized(item) == normalized(expected)
+    print('PASS: signed notification template, empty app selection, local notify-bird-inbox (not a write test)')

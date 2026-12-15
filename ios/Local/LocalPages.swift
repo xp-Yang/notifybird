@@ -76,11 +76,6 @@ extension LocalVault {
                 guard let id = sqlite3_column_text(row, 0) else { throw LocalIssue.storage }
                 page.latest = try self.entry(String(cString: id), cache: true)
             }
-            // A previous install may have a retained automatic entry but no receipt yet.
-            if page.latest != nil && !page.intake.hasCollected {
-                page.intake.recordCapture()
-                try save(page.intake)
-            }
             page.groups = try groups()
             page.watched = try watchedGroups()
             try execute("SELECT max(rowid) FROM entry") { page.watermark = Int(sqlite3_column_int64($0,0)) }
