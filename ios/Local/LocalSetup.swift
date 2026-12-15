@@ -76,6 +76,14 @@ struct CaptureGuide: View {
     private static let shareURL = URL(string: "https://www.icloud.com/shortcuts/5f3424a05c90479bb994a03b237719f1")!
 
     var body: some View {
+        ScrollViewReader { proxy in
+            steps.onChange(of: store.finishingSetup, initial: true) { _, finishing in
+                if firstRun && finishing { proxy.scrollTo("authorize", anchor: .center) }
+            }
+        }
+    }
+
+    private var steps: some View {
         List {
             Section {
                 Link(destination: Self.shareURL) {
@@ -106,7 +114,7 @@ struct CaptureGuide: View {
             }
 
             Section("3 · 授权文件访问") {
-                Text("系统询问是否允许访问「notify-bird-inbox」时，点「好」。")
+                Text("若系统询问是否允许「知更鸟-聆听」输出 1 个文本项目，点「允许一次」。")
                 Button {
                     launching = true
                     launchFailed = false
@@ -118,15 +126,16 @@ struct CaptureGuide: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(launching || !store.ready)
                 .accessibilityIdentifier("setup.authorize")
+                .id("authorize")
 
                 if launchFailed {
                     Text("无法打开快捷指令。请确认已添加「知更鸟-聆听」，再试一次。")
                 } else if let trial = store.data.intake.pendingTrial, !launching {
-                    Text(trial.interrupted ? "授权未完成。请确认保存位置后重试。" : "尚未确认试写。请确认保存位置是 notify-bird-inbox，再点「授权文件访问」。")
+                    Text(trial.interrupted ? "试写未完成，请再点「授权文件访问」。" : "尚未确认试写。请确认保存位置是 notify-bird-inbox，再点「授权文件访问」。")
                 } else if !firstRun, let verified = store.data.intake.verifiedAt {
                     Label("上次试写成功：\(InboxDay.format(verified, "M月d日 HH:mm"))", systemImage: "checkmark.circle")
                 } else {
-                    Text("试写文件核对并删除后，自动进入「分组」。试写不代表自动化已开启。")
+                    Text("试写成功后会自动进入「分组」。试写不代表自动化已开启。")
                 }
                 if store.scanError || (store.lastImport?.failed ?? 0) > 0 {
                     NavigationLink("收集遇到问题，查看原因") { CollectionIssues() }
@@ -153,6 +162,49 @@ struct CaptureGuide: View {
         } catch {
             launching = false
             store.issue = LocalStore.message(error)
+        }
+    }
+}
+
+struct SetupSuccess: View {
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+    let onFinish: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.16).ignoresSafeArea()
+            VStack(spacing: 14) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 58, weight: .medium))
+                    .foregroundStyle(.green).accessibilityHidden(true)
+                Text("配置成功").font(.title3.bold())
+                    .accessibilityIdentifier("setup.success")
+            }
+            .padding(.horizontal, 42).padding(.vertical, 28)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26))
+            .shadow(color: .black.opacity(0.12), radius: 18, y: 6)
+            .scaleEffect(visible || reduceMotion ? 1 : 0.82)
+        }
+        .opacity(visible ? 1 : 0)
+        .task(id: phase) {
+            guard phase == .active else { return }
+            do {
+                // Let the guide settle after the system switches back from Shortcuts.
+                if !visible {
+                    try await Task.sleep(for: .milliseconds(250))
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.36, bounce: 0.24)) {
+                        visible = true
+                    }
+                    AccessibilityNotification.Announcement("配置成功").post()
+                }
+                try await Task.sleep(for: .milliseconds(1500))
+                onFinish()
+            } catch {
+                // On interruption, wait for the foreground task to resume the transition.
+                return
+            }
         }
     }
 }

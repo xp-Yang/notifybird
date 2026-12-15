@@ -189,12 +189,12 @@ def main():
         assert info['CFBundleURLTypes'] == [{'CFBundleURLSchemes': ['notifybird-inbox']}]
         assert info['NSAppTransportSecurity']['NSAllowsArbitraryLoads'] and info['NSLocalNetworkUsageDescription']
         assert info['CFBundleDisplayName']==info['CFBundleName']=='知更鸟'
-        assert info['CFBundleShortVersionString']=='1.2.13' and info['CFBundleVersion']=='13' and info['NSFaceIDUsageDescription']
+        assert info['CFBundleShortVersionString']=='1.2.14' and info['CFBundleVersion']=='14' and info['NSFaceIDUsageDescription']
         assert not any(app.glob('*.shortcut'))
         share_url = b'https://www.icloud.com/shortcuts/5f3424a05c90479bb994a03b237719f1'
         assert any(share_url in binary.read_bytes() for binary in (app/NAME, app/(NAME+'.debug.dylib')) if binary.is_file())
         assert b'SaveLocalNotice' in (app/'Metadata.appintents/extract.actionsdata').read_bytes()
-        print('PASS: 知更鸟 1.2.13, direct iCloud link, no bundled shortcut and intent')
+        print('PASS: 知更鸟 1.2.14, direct iCloud link, no bundled shortcut and intent')
         runtimes=json.loads(sim('list','runtimes','-j'))['runtimes']
         choices=[r for r in runtimes if r['isAvailable'] and '.iOS-' in r['identifier'] and int(r['version'].split('.')[0])>=17]
         if not choices:

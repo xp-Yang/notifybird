@@ -63,6 +63,14 @@ final class LocalStore: ObservableObject {
     private var retry = IntakeRetry()
     private var retryJob: Task<Void, Never>?
     @Published private(set) var scanError = false
+    @Published private var pendingSetupSuccess = false
+    var finishingSetup: Bool { pendingSetupSuccess && data.intake.verifiedAt != nil }
+
+    func finishSetup() {
+        guard finishingSetup else { return }
+        tab = 0
+        pendingSetupSuccess = false
+    }
 
     func pauseIntake() {
         watching = false
@@ -121,6 +129,9 @@ final class LocalStore: ObservableObject {
         do {
             let page = try await library.refresh(importFiles: scan)
             guard !locked else { return }
+            // A follow-up scan can supersede this refresh while the file is removed.
+            // Preserve the one-shot event until the visible guide has presented it.
+            if page.outcome.completedSetup { pendingSetupSuccess = true }
             if scan {
                 scanError = page.issue == .storage
                 if !scanError { lastImport = page.outcome }
@@ -190,6 +201,7 @@ final class LocalStore: ObservableObject {
         do {
             runner.stop(reset: true)
             try await library.clear()
+            pendingSetupSuccess = false
             stopRetry(); lastImport = nil; scanError = false; checkStatus = .idle; tab = 0
             await load(scan: false)
         } catch { issue = Self.message(error) }
@@ -222,8 +234,15 @@ struct NotifyBirdApp: App {
                     UnlockInbox()
                 } else if !store.ready && !store.scanError {
                     ProgressView()
-                } else if store.data.intake.verifiedAt == nil {
+                } else if store.data.intake.verifiedAt == nil || store.finishingSetup {
                     NavigationStack { CaptureGuide(firstRun: true) }
+                        .allowsHitTesting(!store.finishingSetup)
+                        .accessibilityHidden(store.finishingSetup)
+                        .overlay {
+                            if store.finishingSetup {
+                                SetupSuccess(onFinish: store.finishSetup)
+                            }
+                        }
                 } else {
                     TabView(selection: $store.tab) {
                         GroupsView().tabItem { Label("分组", systemImage: "rectangle.stack") }.tag(0)

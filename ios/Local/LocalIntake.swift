@@ -155,6 +155,7 @@ struct LocalDrop {
         var failed: Int { problems.count }
         var total: Int { imported + duplicate + failed + probes }
         var waitingForTrial = false
+        var completedSetup = false // One scan only; never replay a stored receipt.
         var retryable: Bool { waitingForTrial || problems.contains { $0.reason.retryable } }
     }
     private func candidates() throws -> [URL] {
@@ -387,12 +388,17 @@ struct LocalDrop {
 
     func collect(into vault: LocalVault, now: Date = .now) throws -> Outcome {
         var urls = try candidates()
-        var waiting = false
-        if let request = try vault.intake().pendingTrial, request.valid(at: now), !request.interrupted {
+        let log = try vault.intake()
+        var waiting = false, completedSetup = false
+        if let request = log.pendingTrial, request.valid(at: now), !request.interrupted {
             let trials = urls.filter { isTrialOutput($0, for: request, at: now) }
             if trials.count == 1, let file = trials.first {
                 // The file and callback can arrive in either order.
-                if request.completed != nil { waiting = try !consume(file, request: request, in: vault, at: now) }
+                if request.completed != nil {
+                    let consumed = try consume(file, request: request, in: vault, at: now)
+                    waiting = !consumed
+                    completedSetup = consumed && log.verifiedAt == nil
+                }
                 urls.removeAll { $0 == file }
             } else {
                 waiting = request.completed != nil && trials.isEmpty
@@ -400,6 +406,7 @@ struct LocalDrop {
         }
         var result = try collect(urls, into: vault, now: now)
         result.waitingForTrial = waiting
+        result.completedSetup = completedSetup
         return result
     }
 }
