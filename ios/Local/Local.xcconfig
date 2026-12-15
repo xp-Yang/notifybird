@@ -1,0 +1,6 @@
+// Use a unique bundle ID and local signing settings for device builds.
+PRODUCT_BUNDLE_IDENTIFIER = org.example.notifybird
+// Keep this derivation domain stable for the lifetime of each installation.
+VAULT_NAMESPACE = notifybird.local
+ADDITIONAL_DROP_TAG =
+#include? "../../private/Local.local.xcconfig"

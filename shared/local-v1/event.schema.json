@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "notifybird local event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "event_id", "time_ms", "app", "title", "body"],
+  "properties": {
+    "schema": { "const": 1 },
+    "event_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$" },
+    "time_ms": { "type": "integer", "minimum": 1 },
+    "app": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "title": { "type": "string", "maxLength": 1024 },
+    "body": { "type": "string", "minLength": 1, "maxLength": 32768 }
+  }
+}
