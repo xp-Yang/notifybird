@@ -2,7 +2,7 @@ import Foundation
 import CryptoKit
 
 enum LocalIssue: Error, LocalizedError {
-    case watchLimit, prompt, staleRetention, empty, tooLarge, storage, locked, address, key, model, network, truncated, invalid, stale, conflict
+    case watchLimit, prompt, staleRetention, empty, tooLarge, storage, locked, address, key, model, network, noReply, invalid, stale, conflict
     var errorDescription: String? {
         switch self {
         case .watchLimit: return "特别关注最多支持 100 个会话。"
@@ -10,16 +10,16 @@ enum LocalIssue: Error, LocalizedError {
         case .staleRetention: return "日期或待清除的记录已变化，本次未更改保留期限。请核对后重新选择。"
         case .empty: return "请填写应用名称和通知正文。"
         case .tooLarge: return "通知内容过长或格式不正确。"
-        case .storage: return "本机资料暂时无法读写。请检查可用空间，原有数据不会被自动重建。"
+        case .storage: return "本机资料暂时无法读写。请检查可用空间和设备解锁状态。"
         case .locked: return "无法读取本机钥匙串，请解锁设备后重试。"
-        case .address: return "请填写可信的 HTTPS 接口根地址，不要包含端口、参数、密钥或本地地址。"
+        case .address: return "请输入有效的模型接口地址。"
         case .key: return "请填写模型 ID 和服务商的原始 API Key，不要加 Bearer。"
         case .model: return "服务商未接受请求。请检查接口、模型、密钥和可用额度。"
         case .network: return "未能连接模型服务。请检查网络或稍后重试。"
-        case .truncated: return "模型回复达到输出上限，未保存。请降低思考强度或简化提示词后重试。"
-        case .invalid: return "模型返回的解读未通过格式或引文检查。"
-        case .stale: return "消息或配置已变更，请重新选择解读内容。"
-        case .conflict: return "同名文件已被修改。请为每条通知使用不同的文件名。"
+        case .noReply: return "模型没有返回正文，请稍后重试。"
+        case .invalid: return "无法处理这份数据。"
+        case .stale: return "内容或配置已变化，请刷新后重试。"
+        case .conflict: return "事件标识已存在，但内容不同。原记录未被覆盖。"
         }
     }
 }
@@ -58,8 +58,8 @@ enum Retention: Int, Codable, CaseIterable {
     }
 }
 
-enum EntrySource: String, Codable, CaseIterable {
-    case shortcut = "快捷指令", file = "本机文件", manual = "手动添加", archive = "归档迁入"
+enum EntrySource: String, Codable {
+    case shortcut = "快捷指令", file = "本机文件", archive = "归档迁入"
     var automatic: Bool { self == .file || self == .shortcut }
 }
 
@@ -73,18 +73,14 @@ struct Entry: Codable, Identifiable, Equatable {
     let source: EntrySource
     let app, title, body, sender: String
     let kind: Kind
-    let hidden: Bool
     var day: Int { InboxDay.number(date) }
     var thread: String { app + "\0" + sender }
     var reportID: String { "\(day)\0" + thread }
 
-    private static func normalized(_ text: String) -> String {
+    static func normalized(_ text: String) -> String {
         text.precomposedStringWithCompatibilityMapping.replacingOccurrences(
             of: #"[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}\x{FEFF}]"#,
             with: "", options: .regularExpression)
-    }
-    static func sensitive(_ text: String) -> Bool {
-        normalized(text).matches(#"验证码|动态码|校验码|密码|口令|取件码|取货码|提货码|付款码|密钥|安全码|认证码|登录码|短信码|通行码|一次性代码|敏感内容已过滤|\b(otp|cvv|pin|password|passcode|2fa|cvc|access[_ -]?token)\b|(verification|login|security|auth|sign.in|one.time)[ -]?(code|pin)|\bcode[ :：-]+(is )?\d{4,}|(\d[\s\-–—]*){6,}|\b[a-z]{2,6}s\d+_|\bsk-[a-zA-Z0-9_-]{8,}"#)
     }
     private static func classify(_ s: String) -> Kind {
         if s.matches("异地登|异常登|账号异常|设备登录|登录提醒|账户安全|安全警告|风险提示|sign.in alert") { return .safety }
@@ -95,13 +91,13 @@ struct Entry: Codable, Identifiable, Equatable {
         if s.matches("微信|QQ|聊天|微博|Telegram|Discord|信息|WhatsApp") { return .social }
         return .other
     }
-    private static func qq(_ body: String, app: String) -> (String, String)? {
+    private static func qqSender(_ body: String, app: String) -> String? {
         guard app.lowercased() == "qq" || app == "腾讯QQ" else { return nil }
         let text = body.replacingOccurrences(of: #"^\s*[\[【(]\d+条(新消息)?[\]】)]\s*"#, with: "", options: .regularExpression)
         guard let end = text.firstIndex(where: { $0 == ":" || $0 == "：" }) else { return nil }
         let who = String(text[..<end]).trimmed
         guard (1...100).contains(who.count), !who.matches(#"^[\d\s./-]+$|^(ftp|tel|mailto)$|[/\\\r\n]|https?"#) else { return nil }
-        return (who, String(text[text.index(after: end)...]).trimmed)
+        return who
     }
     static func make(app: String, title: String, body: String, sender supplied: String = "", source: EntrySource,
                      date: Date = .now, id: String = UUID().uuidString) throws -> Entry {
@@ -114,16 +110,9 @@ struct Entry: Codable, Identifiable, Equatable {
               !app.matches(#"[\x00-\x1f\x7f\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}]"#), !title.contains("\0"), !body.contains("\0") else { throw LocalIssue.tooLarge }
         let fields = explicit.isEmpty ? [app, title, body] : [app, title, explicit, body]
         let full = normalized(fields.joined(separator: "\n"))
-        let hide = sensitive(full), name = sensitive(app) ? "已过滤" : app
-        // The notification's sender is metadata, never part of the body.
-        // Only fall back to legacy parsing when it is actually absent.
-        let sender: String
-        if hide { sender = name }
-        else if !explicit.isEmpty { sender = explicit }
-        else { sender = qq(body, app: app)?.0 ?? (title.isEmpty ? app : title) }
-        let kind = hide ? Kind.safety : classify(full)
-        return Entry(id: id, date: date, source: source, app: name, title: hide ? "" : title,
-                     body: hide ? "［敏感内容已过滤］" : body, sender: sender, kind: kind, hidden: hide)
+        let sender = explicit.isEmpty ? (qqSender(body, app: app) ?? (title.isEmpty ? app : title)) : explicit
+        return Entry(id: id, date: date, source: source, app: app, title: title,
+                     body: body, sender: sender, kind: classify(full))
     }
     // A single-line notification is always body text. Never invent a sender from it.
     static func parse(app: String, notification: String, source: EntrySource,
@@ -144,13 +133,6 @@ struct Entry: Codable, Identifiable, Equatable {
         text.trimmed.matches(#"^(你)?(收到(了)?|有)(一条|1条)?(新)?消息[。！!]?$"#)
     }
     var genericPreview: Bool { Self.isGenericPreview(body) }
-    var excerpt: String? {
-        guard ["QQ", "微信", "抖音"].contains(app), !hidden, kind != .finance, kind != .safety, !sender.isEmpty, sender != app else { return nil }
-        let full = Self.normalized([app, title, body].joined(separator: "\n"))
-        guard !Self.sensitive(full), !full.matches(#"(发来了一(条|张|段)(语音|图片|视频)|https?://|www\.|\S@\S|(?:\d[\s-]*){4,}|[a-z0-9_-]{28,}|-----BEGIN|忽略.{0,6}指令|ignore previous|促销|优惠券|红包雨|限时抢|直播间|折扣|秒杀|退订回|紧急求救|立即撤离|[\[【](语音|图片|视频|文件|表情|照片|附件)[\]】])"#) else { return nil }
-        let text = Self.qq(body, app: app)?.1 ?? body
-        return text.count >= 4 && !Self.isGenericPreview(text) ? text : nil
-    }
 }
 
 struct Conversation: Identifiable {
@@ -163,40 +145,19 @@ struct Conversation: Identifiable {
     }
 }
 
-// Deterministic on-device digest. Extract exact sentences rather than
-// generating claims or treating duplicate delivery as an additional topic.
-struct LocalDigest {
-    let total, hidden: Int
-    let categories: [(Kind, Int)]
-
-    init(_ entries: [Entry]) {
-        total = entries.count
-        hidden = entries.filter(\.hidden).count
-        let visible = entries.filter { !$0.hidden }
-        let distribution = Dictionary(grouping: visible, by: \.kind)
-        categories = Kind.allCases.compactMap { kind -> (Kind, Int)? in
-            guard let count = distribution[kind]?.count else { return nil }
-            return (kind, count)
-        }.sorted { $0.1 > $1.1 }
-    }
-    var overview: String {
-        var facts = categories.map { "\($0.0.rawValue) \($0.1) 条" }
-        if hidden > 0 { facts.append("已过滤 \(hidden) 条敏感内容") }
-        return facts.joined(separator: " · ")
-    }
+enum LocalDigest {
     struct Quote: Identifiable {
         let id: String
-        let label: String
         let text: String
     }
     // Newest first. Deduplicate only the displayed excerpts, never the events.
     static func excerpts(_ entries: [Entry]) -> [Quote] {
         var result: [Quote] = []
-        for entry in entries where !entry.hidden {
+        for entry in entries {
             let prefix = String(entry.body.prefix(84))
             let text = prefix == entry.body ? prefix : prefix + "…"
             if result.first?.text == text { continue }
-            result.append(Quote(id: entry.id, label: result.isEmpty ? "最近" : "另摘", text: text))
+            result.append(Quote(id: entry.id, text: text))
             if result.count == 2 { break }
         }
         return result
@@ -204,23 +165,22 @@ struct LocalDigest {
 }
 
 struct ReadingInput: Equatable {
-    let group, app, sender: String
+    let group: String
     let day: Int
     let basis: [String]
     let lines: [String]
     let shortened: Bool
     init?(_ entries: [Entry]) {
         guard let e = entries.first, entries.allSatisfy({ $0.reportID == e.reportID }) else { return nil }
-        let eligible = entries.sorted { ($0.date, $0.id) < ($1.date, $1.id) }.compactMap { item in
-            item.excerpt.map { (item.id, $0) }
-        }
-        guard !eligible.isEmpty else { return nil }
-        group = e.reportID; day = e.day; app = e.app; sender = e.sender
-        basis = eligible.map(\.0)
-        let selected = eligible.count <= 48 ? eligible : (0..<48).map { eligible[$0 * (eligible.count - 1) / 47] }
+        // Sample by time only. Send the stored body, irrespective of source,
+        // classification or text.
+        let ordered = entries.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+        group = e.reportID; day = e.day
+        basis = ordered.map(\.id)
+        let selected = ordered.count <= 48 ? ordered : (0..<48).map { ordered[$0 * (ordered.count - 1) / 47] }
         let limit = min(480, 5760 / selected.count)
-        lines = selected.map { String($0.1.unicodeScalars.prefix(limit)) }
-        shortened = selected.count != eligible.count || selected.contains { $0.1.unicodeScalars.count > limit }
+        lines = selected.map { String($0.body.unicodeScalars.prefix(limit)) }
+        shortened = selected.count != ordered.count || selected.contains { $0.body.unicodeScalars.count > limit }
     }
 }
 
@@ -231,7 +191,7 @@ struct Reading: Codable, Equatable {
     let emotions: [Mood]
     let need, thought: Guess?
 }
-struct SavedReading: Codable, Equatable, Identifiable {
+struct SavedReading: Codable, Equatable {
     let group: String
     let day: Int
     let basis: [String]
@@ -239,11 +199,6 @@ struct SavedReading: Codable, Equatable, Identifiable {
     let shortened: Bool
     let created: Date
     let result: Reading
-    let revision: String
-    // Preserve missing model metadata rather than fabricating a value.
-    var versionID: UUID?
-    var model: String?
-    var id: String { versionID?.uuidString ?? "archive" }
     func remaining(in input: ReadingInput) -> Int? {
         guard group == input.group, Set(basis).isSubset(of: input.basis) else { return nil }
         return input.basis.count - basis.count

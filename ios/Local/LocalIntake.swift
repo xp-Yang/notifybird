@@ -47,7 +47,7 @@ struct IntakeLog: Equatable, Codable {
     mutating func accept(_ source: EntrySource, at date: Date) {
         prune(date)
         switch source {
-        case .manual, .archive: break
+        case .archive: break
         case .file: files += 1; lastFile = date
         case .shortcut: actions += 1; lastAction = date
         }
@@ -55,7 +55,7 @@ struct IntakeLog: Equatable, Codable {
 }
 
 // End-to-end checks count messages users can actually find in the inbox. A
-// manual paste or built-in synthetic probe is not proof of automatic receipt.
+// restored archive or built-in synthetic probe is not proof of automatic receipt.
 struct CaptureTrial: Equatable, Codable {
     let start: Date
     let token: String
@@ -72,13 +72,8 @@ struct CaptureTrial: Equatable, Codable {
         var files = 0, direct = 0
         var duplicates: Int { files + direct - unique.count }
     }
-    func count(_ entries: [Entry]) -> Progress {
-        var result = Progress()
-        for e in entries { include(e, in: &result) }
-        return result
-    }
     func include(_ e: Entry, in result: inout Progress) {
-        guard e.source.automatic, !e.hidden, e.date >= start.addingTimeInterval(-1) else { return }
+        guard e.source.automatic, e.date >= start.addingTimeInterval(-1) else { return }
         let body = e.body.trimmed
         guard let range = body.range(of: prefix, options: .backwards) else { return }
         let leading = body[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -122,7 +117,7 @@ struct ProbeResult: Codable, Equatable {
 }
 
 enum DropError: Error, Equatable {
-    case incomplete, invalidText, noNotification, invalidJSON, expiredTest, template, oversized, expired, future, conflict, ambiguousDeletion, storage, cleanup
+    case incomplete, invalidText, noNotification, invalidJSON, expiredTest, template, oversized, expired, future, conflict, storage, cleanup
     var retryable: Bool {
         switch self {
         case .incomplete, .invalidJSON, .invalidText, .storage, .cleanup: return true
@@ -135,13 +130,12 @@ enum DropError: Error, Equatable {
         case .noNotification: return "没有收到通知正文。若点了播放键，改用真实通知触发；若由通知触发，检查正文变量是否能提供文本。"
         case .invalidText: return "请检查 UTF-8 编码、应用名和正文"
         case .invalidJSON: return "JSON 格式或事件字段不符合 v1 规范"
-        case .expiredTest: return "旧的测试文字已过期，可删除后重新测试"
+        case .expiredTest: return "测试已过期，请重新测试。"
         case .template: return "请替换占位符，使用模板时勿重复加结束标记"
         case .oversized: return "文件超过 140 KB，或字段超出长度限制"
         case .expired: return "通知超出所选保留期限，文件仍在待导入目录。可在设置中延长保留期限后重试。"
         case .future: return "时间异常，请检查设备时钟"
         case .conflict: return "事件标识重复但内容不同，原记录未覆盖。请检查来源的事件编号。"
-        case .ambiguousDeletion: return "已删除过同名消息。确认这是新通知后，请保留文件名前缀，换用新的文件名再检查。"
         case .storage: return "读写失败，请检查权限、解锁状态和剩余空间"
         case .cleanup: return "已入库或去重，暂存文件未能移除"
         }
@@ -185,7 +179,7 @@ struct LocalDrop {
         let fingerprint: String?
         var id: String { name }
         var removable: Bool {
-            fingerprint != nil && ![.storage, .cleanup, .ambiguousDeletion, .conflict].contains(reason)
+            fingerprint != nil && ![.storage, .cleanup, .conflict].contains(reason)
         }
     }
     struct Outcome {
@@ -283,7 +277,6 @@ struct LocalDrop {
         let item: Entry
         let bytes: Data
         var probe: DropProbe?
-        var filenameID: String?
     }
     private func decode(_ url: URL, now: Date, vault: LocalVault? = nil) throws -> Decoded {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isSymbolicLinkKey, .isRegularFileKey]
@@ -312,20 +305,20 @@ struct LocalDrop {
         guard !normalized.hasPrefix("\n") else { throw DropError.invalidText }
         let framed = normalized.trimmingCharacters(in: .newlines)
         guard framed.hasSuffix(footer) else { throw DropError.incomplete }
-        let oldID = "file-" + url.lastPathComponent.digest
+        let nameID = "file-" + url.lastPathComponent.digest
         let probe = DropProbe.identify(url.lastPathComponent, data)
-        let id = probe == nil ? vault?.textID(nameID: oldID, date: date, bytes: data) : nil
+        let id = probe == nil ? vault?.textID(nameID: nameID, date: date, bytes: data) : nil
         let item: Entry
         do {
             let content = framed.dropLast(footer.count)
             if senderFormat {
-                item = try Self.senderEntry(content, date: date, id: id ?? oldID)
+                item = try Self.senderEntry(content, date: date, id: id ?? nameID)
             } else {
-                item = try Self.legacyEntry(content, name: url.lastPathComponent, tag: tag, footer: footer, date: date, id: id ?? oldID)
+                item = try Self.templateEntry(content, name: url.lastPathComponent, tag: tag, footer: footer, date: date, id: id ?? nameID)
             }
         } catch LocalIssue.tooLarge { throw DropError.oversized }
           catch is LocalIssue { throw DropError.invalidText }
-        return Decoded(item: item, bytes: data, probe: probe, filenameID: id == nil ? nil : oldID)
+        return Decoded(item: item, bytes: data, probe: probe)
     }
 
     // The filename identifies the format only. App/sender can contain hyphens,
@@ -341,7 +334,7 @@ struct LocalDrop {
               sender != "[发件人]", !["[正文]", "[通知正文]", "[通知文本]"].contains(body) else { throw DropError.template }
         return try Entry.make(app: app, title: title, body: body, sender: sender, source: .file, date: date, id: id)
     }
-    private static func legacyEntry(_ content: Substring, name: String, tag: String, footer: String, date: Date, id: String) throws -> Entry {
+    private static func templateEntry(_ content: Substring, name: String, tag: String, footer: String, date: Date, id: String) throws -> Entry {
         let pair = content.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
         guard pair.count == 2 else { throw DropError.invalidText }
         let app = String(pair[0]).trimmed, payload = String(pair[1])
@@ -365,7 +358,7 @@ struct LocalDrop {
                     let decoded = try decode(target, now: now, vault: vault)
                     let item = decoded.item, probe = decoded.probe
                     guard stamp != nil, fingerprint(target) == stamp else { throw DropError.incomplete }
-                    let inserted = try vault.add(item, at: now, probe: probe, filenameID: decoded.filenameID)
+                    let inserted = try vault.add(item, at: now, probe: probe)
                     do {
                         guard fingerprint(target) == stamp, try read(target) == decoded.bytes else { throw DropError.cleanup }
                         try FileManager.default.removeItem(at: target)

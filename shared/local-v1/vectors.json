@@ -1,9 +1,9 @@
 [
-  {"input":{"schema":1,"event_id":"wx-01","time_ms":1780000000123,"app":"微信","title":"小西","body":"明天请确认项目进度。"},"expected":{"sender":"小西","kind":"工作","hidden":false,"excerpt":"明天请确认项目进度。"}},
-  {"input":{"schema":1,"event_id":"qq-02","time_ms":1780000000124,"app":"QQ","title":"读书小组","body":"[3条新消息]木木：要不要一起看这本书？"},"expected":{"sender":"木木","kind":"社交","hidden":false,"excerpt":"要不要一起看这本书？"}},
-  {"input":{"schema":1,"event_id":"dou-03","time_ms":1780000000125,"app":"抖音","title":"小西","body":"今天去听音乐会吗？"},"expected":{"sender":"小西","kind":"娱乐","hidden":false,"excerpt":"今天去听音乐会吗？"}},
-  {"input":{"schema":1,"event_id":"wx-04","time_ms":1780000000126,"app":"微信","title":"提醒","body":"一次性验证码 １２３４５６"},"expected":{"sender":"微信","kind":"安全","hidden":true,"excerpt":null}},
-  {"input":{"schema":1,"event_id":"wx-05","time_ms":1780000000127,"app":"微信","title":"同事","body":"转账后请回复我。"},"expected":{"sender":"同事","kind":"财务","hidden":false,"excerpt":null}},
-  {"input":{"schema":1,"event_id":"ls-06","time_ms":1780000000128,"app":"飞书","title":"团队","body":"周一请提交工作计划。"},"expected":{"sender":"团队","kind":"工作","hidden":false,"excerpt":null}},
-  {"input":{"schema":1,"event_id":"wx-07","time_ms":1780000000129,"app":"微信","title":"","body":"这是一条单行通知。"},"expected":{"sender":"微信","kind":"社交","hidden":false,"excerpt":null}}
+  {"input":{"schema":1,"event_id":"wx-01","time_ms":1780000000123,"app":"微信","title":"小西","body":"明天请确认项目进度。"},"expected":{"sender":"小西","kind":"工作"}},
+  {"input":{"schema":1,"event_id":"qq-02","time_ms":1780000000124,"app":"QQ","title":"读书小组","body":"[3条新消息]木木：要不要一起看这本书？"},"expected":{"sender":"木木","kind":"社交"}},
+  {"input":{"schema":1,"event_id":"dou-03","time_ms":1780000000125,"app":"抖音","title":"小西","body":"今天去听音乐会吗？"},"expected":{"sender":"小西","kind":"娱乐"}},
+  {"input":{"schema":1,"event_id":"wx-04","time_ms":1780000000126,"app":"微信","title":"提醒","body":"一次性验证码 １２３４５６"},"expected":{"sender":"提醒","kind":"社交"}},
+  {"input":{"schema":1,"event_id":"wx-05","time_ms":1780000000127,"app":"微信","title":"同事","body":"转账后请回复我。"},"expected":{"sender":"同事","kind":"财务"}},
+  {"input":{"schema":1,"event_id":"ls-06","time_ms":1780000000128,"app":"飞书","title":"团队","body":"周一请提交工作计划。"},"expected":{"sender":"团队","kind":"工作"}},
+  {"input":{"schema":1,"event_id":"wx-07","time_ms":1780000000129,"app":"微信","title":"","body":"这是一条单行通知。"},"expected":{"sender":"微信","kind":"社交"}}
 ]

@@ -2,13 +2,18 @@ import Foundation
 import SQLite3
 
 struct ModelOutput {
-    let reading: Reading
+    let content: String?
     let tokens: Int?
-    static func tokens(_ data: Data) -> Int? {
+
+    // Only unwrap the Chat Completions transport. A probe never reads an
+    // interpretation, and reasoning_content is never used as a final reply.
+    static func response(_ data: Data) throws -> Self {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let usage = json["usage"] as? [String: Any], let n = usage["total_tokens"] as? Int,
-              (0...100_000_000).contains(n) else { return nil }
-        return n
+              let choices = json["choices"] as? [[String: Any]], let first = choices.first else { throw LocalIssue.model }
+        let message = first["message"] as? [String: Any]
+        let usage = json["usage"] as? [String: Any]
+        let tokens = (usage?["total_tokens"] as? Int).flatMap { (0...100_000_000).contains($0) ? $0 : nil }
+        return Self(content: message?["content"] as? String, tokens: tokens)
     }
 }
 struct UsageSummary {
@@ -46,7 +51,7 @@ extension LocalVault {
 }
 
 enum BatchMode {
-    case all, missing, updated, selected(Set<String>)
+    case pending(app: String?), single(String)
 }
 
 extension DailyPage {
@@ -55,10 +60,14 @@ extension DailyPage {
         for group in Conversation.grouped(entries) {
             try Task.checkCancellation()
             let key = group.first.reportID, saved = readings[key]
-            if case .selected(let keys) = mode, !keys.contains(key) { continue }
-            if case .missing = mode, saved != nil { continue }
+            switch mode {
+            case .pending(let app):
+                if let app, app != group.first.app { continue }
+            case .single(let target):
+                if target != key { continue }
+            }
             guard let input = ReadingInput(group.entries) else { continue }
-            if case .updated = mode, (saved?.remaining(in: input) ?? 0) <= 0 { continue }
+            if case .pending = mode, let saved, (saved.remaining(in: input) ?? 0) == 0 { continue }
             if watched.contains(group.id) { priority.append(input) } else { others.append(input) }
         }
         return priority + others
@@ -72,7 +81,6 @@ struct BatchStatus {
     var successes = 0, errors = 0
     var note: String?
     var failures: [String: String] = [:]
-    func failed(on day: Int) -> Set<String> { Set(failures.keys.filter { $0.hasPrefix("\(day)\0") }) }
 }
 
 // One serial queue for the entire app, independent of the visible tab. The
@@ -99,7 +107,7 @@ struct BatchStatus {
             do {
                 let plan = try await library.plan(day, mode: mode, revision: revision)
                 guard ticket == id else { return }
-                if plan.isEmpty { status.note = "没有符合条件的会话。"; return }
+                if plan.isEmpty { status.note = "暂无新消息"; return }
                 for input in plan {
                     while status.paused && ticket == id { await withCheckedContinuation { waiting = $0 } }
                     guard ticket == id, !Task.isCancelled else { return }

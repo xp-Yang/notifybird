@@ -15,21 +15,14 @@ struct ArchiveNotice: Codable {
               !sender.contains("\0"), subtitle.unicodeScalars.count <= 2048 else { throw LocalIssue.invalid }
         let parts = [subtitle.trimmed, body.trimmed].filter { !$0.isEmpty }
         let text = parts.isEmpty ? (title.trimmed.isEmpty ? "［无正文］" : title) : parts.joined(separator: "\n")
-        let item = try Entry.make(app: app, title: title, body: text, source: .archive,
-                                  date: date, id: "v1-" + ("notifybird.archive.v1:" + id).digest)
-        if item.hidden { return item }
-        if Entry.sensitive(sender) {
-            return try Entry.make(app: app, title: "", body: "［敏感内容已过滤］", source: .archive, date: date, id: item.id)
-        }
-        return Entry(id: item.id, date: date, source: .archive, app: item.app, title: item.title,
-                     body: item.body, sender: sender.trimmed.isEmpty ? item.sender : sender.trimmed,
-                     kind: item.kind, hidden: false)
+        return try Entry.make(app: app, title: title, body: text, sender: sender, source: .archive,
+                              date: date, id: "v1-" + ("notifybird.archive.v1:" + id).digest)
     }
 }
 
 struct ArchiveReceipt: Codable {
     let digest: String
-    let before, inserted, matched, deleted, after, versions: Int
+    let before, inserted, matched, deleted, after, reports: Int
 }
 
 enum ArchiveTransfer {
@@ -43,11 +36,6 @@ enum ArchiveTransfer {
         let secret = try own.sharedSecretFromKeyAgreement(with: other)
         return secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data("notifybird.v1.transfer".utf8),
                                              sharedInfo: Data("archive-notices-only".utf8), outputByteCount: 32)
-    }
-    static func seal(_ json: Data, sender: PrivateKey, recipient: Data) throws -> Data {
-        guard json.count <= capacity - 60,
-              let box = try AES.GCM.seal(json, using: key(sender, recipient)).combined else { throw LocalIssue.tooLarge }
-        return sender.publicKey.rawRepresentation + box
     }
     static func decode(_ packet: Data, recipient: PrivateKey, expected: String, now: Date) throws -> [Entry] {
         let sender = packet.prefix(32)

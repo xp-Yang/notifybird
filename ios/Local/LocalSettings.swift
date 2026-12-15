@@ -3,11 +3,7 @@ import SwiftUI
 struct LocalSettings: View {
     @EnvironmentObject private var store: LocalStore
     @AppStorage("theme") private var theme = "system"
-    @State private var clearing: Erase?
-    private enum Erase: String, Identifiable {
-        case readings = "清除所有 AI 解读", all = "清空本机收件箱与配置"
-        var id: String { rawValue }
-    }
+    @State private var clearing = false
     var body: some View {
         NavigationStack {
             Form {
@@ -23,7 +19,7 @@ struct LocalSettings: View {
                         }
                     }
                     NavigationLink { UsageView() } label: { Label("AI 调用统计", systemImage: "chart.bar") }
-                } footer: { Text("长按分组可特别关注，按应用与显示名区分。AI 仅在手动发起解读或测试时联网。") }
+                }
                 Section("外观") {
                     Picker("主题", selection: $theme) {
                         Text("跟随系统").tag("system"); Text("浅色").tag("light"); Text("深色").tag("dark")
@@ -34,35 +30,24 @@ struct LocalSettings: View {
                     NavigationLink { IntakeDiagnostics() } label: {
                         Label("收集诊断与验收", systemImage: "waveform.path.ecg")
                     }
-                    if let date = store.lastScan, let result = store.lastImport {
-                        LabeledContent("上次检查", value: InboxDay.format(date, "M月d日 HH:mm:ss"))
-                        Text("新增 \(result.imported) · 重复 \(result.duplicate) · 未处理 \(result.failed)")
-                            .font(.footnote).foregroundStyle(result.failed > 0 ? Color.orange : Color.secondary)
-                    }
                 }
                 PrivacyControls()
                 Section {
                     LabeledContent("本机通知", value: "\(store.data.total) 条")
-                    LabeledContent("已保存解读", value: "\(store.data.versionCount) 份")
+                    LabeledContent("已保存解读", value: "\(store.data.reports) 份")
                     RetentionPicker()
                 } header: { Text("存储与隐私") }
-                  footer: {
-                    if store.data.retention == .forever {
-                        Text("通知和解读加密保存在本机，不自动清除。卸载会丢失本机数据。")
-                    } else {
-                        Text("按通知日期保留最近 \(store.data.retention.rawValue) 个自然日（北京时间，含今天）。读取收件箱时自动删除超期通知和对应的解读。")
-                    }
-                }
                 Section {
-                    Button(Erase.readings.rawValue, role: .destructive) { clearing = .readings }.disabled(store.data.versionCount == 0)
-                    Button(Erase.all.rawValue, role: .destructive) { clearing = .all }
-                } footer: { Text("知更鸟 · " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版")) }
-            }.navigationTitle("设置")
-            .alert(clearing?.rawValue ?? "", isPresented: Binding(get: { clearing != nil }, set: { if !$0 { clearing = nil } }), presenting: clearing) { mode in
-                Button("永久删除", role: .destructive) { Task { await store.clear(all: mode == .all) } }
+                    Button("清空本机收件箱与配置", role: .destructive) { clearing = true }
+                }
+            }
+            .contentMargins(.top, 8, for: .scrollContent)
+            .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
+            .alert("清空本机收件箱与配置？", isPresented: $clearing) {
+                Button("永久删除", role: .destructive) { Task { await store.clear() } }
                 Button("取消", role: .cancel) {}
-            } message: { mode in
-                Text(mode == .all ? "通知、解读、模型密钥和待导入目录中的知更鸟文件都会被删除。请先关闭快捷指令自动化，以免再次写入。不会删除其他应用的数据。" : "删除本机全部解读，保留通知原文和模型配置。")
+            } message: {
+                Text("将删除当前收件箱的通知、解读、统计、模型配置和待导入的知更鸟文件。请先关闭快捷指令自动化，以免再次写入。不会删除其他应用的数据。")
             }
         }
     }
@@ -98,7 +83,7 @@ private struct RetentionPicker: View {
             Button("确认并启用", role: .destructive) { apply(change) }
             Button("取消", role: .cancel) {}
         } message: { change in
-            Text("按通知日期计算（北京时间，含今天）。确认后将立即删除 \(change.entries) 条通知和 \(change.versions) 份解读，以后读取收件箱时自动清除超期记录。删除后无法恢复。")
+            Text("按通知日期计算（北京时间，含今天）。确认后将立即删除 \(change.entries) 条通知和 \(change.reports) 份解读，以后读取收件箱时自动清除超期记录。删除后无法恢复。")
         }
     }
     private func apply(_ change: RetentionChange) {
@@ -120,7 +105,7 @@ struct SourceSettingsView: View {
                     LabeledContent("本机已保存", value: "\(store.data.total) 条")
                     NavigationLink { CaptureGuide() } label: { Label("本机收集指南",systemImage:"bolt.circle") }
                     NavigationLink { IntakeDiagnostics() } label: { Label("收集诊断与验收",systemImage:"waveform.path.ecg") }
-                } footer: { Text("由 iOS 通知自动化发起。要暂停采集，请在系统「快捷指令」中停用对应自动化。") }
+                }
                 Section {
                     if sources.isEmpty { Text("暂无已收集应用").foregroundStyle(.secondary) }
                     ForEach(sources.keys.sorted(),id:\.self) { app in
@@ -137,7 +122,6 @@ struct SourceSettingsView: View {
                         }.padding(.vertical,4)
                     }
                 } header: { Text("通知来源") }
-                  footer: { Text("有记录不代表系统自动化始终生效，请核对最近记录。下拉刷新状态。") }
                 if !sources.isEmpty {
                     Section("类别分布") { Text(digest.overview).font(.subheadline).foregroundStyle(.secondary) }
                 }
@@ -166,7 +150,7 @@ struct ManualCaptureGuide: View {
             if path == 0 { fileSteps } else {
                 Section("直接使用快捷指令动作") {
                     Text("在自动化里添加「存入知更鸟」。「应用名称」选择触发通知的来源应用名称。「通知文本」可传两行文本：第一行通知标题，第二行通知正文。按系统允许的方式立即运行。")
-                    Text("直接过滤并加密保存，不写明文文件。此方式需要系统允许执行知更鸟动作，不适合作为强退后的唯一保障。")
+                    Text("直接加密保存，不写明文文件。此方式需要系统允许执行知更鸟动作，不适合作为强退后的唯一保障。")
                 }
             }
             Section {
@@ -215,7 +199,7 @@ struct ManualCaptureGuide: View {
             Text("用系统「存储文件」写入「我的 iPhone / 知更鸟 / 待导入」，不要用 iCloud 云盘。关闭每次询问与覆盖，首次手动运行授权。")
             Text("知更鸟关闭时不需要启动 App。下次打开自动导入，成功后才删除暂存文件。未处理的文件请检查格式、时间和文件名。")
         } header: { Text("3 · 本地存储与验收") }
-          footer: { Text("暂存文件是明文，导入时才过滤。请排除金融、验证码等敏感来源。锁屏、权限和系统触发条件都可能影响写入。") }
+          footer: { Text("暂存文件是明文，导入时才加密。请排除金融、验证码等敏感来源。锁屏、权限和系统触发条件都可能影响写入。") }
     }
 
 }
@@ -223,161 +207,179 @@ struct ManualCaptureGuide: View {
 struct ModelEditor: View {
     @EnvironmentObject private var store: LocalStore
     @Environment(\.scenePhase) private var phase
+    @Environment(\.dismiss) private var dismiss
+    @State private var profiles: [ModelProfile] = []
+    @State private var editing: ModelProfile?
+    @State private var name = ""
     @State private var base = ""
     @State private var model = ""
     @State private var key = ""
     @State private var prompt = ""
     @State private var thinking = false
-    @State private var probe: Task<Void, Never>?
-    private var canUseSaved: Bool {
-        guard let current = store.model else { return false }
-        return (try? ModelCredential.normalize(base)) == current.base
-    }
-    private var incomplete: Bool { model.trimmed.isEmpty || base.trimmed.isEmpty || (key.trimmed.isEmpty && !canUseSaved) || busy }
+    @State private var loading = true
+    @State private var busy = false
     @State private var issue: String?
     @State private var feedback: String?
     @State private var removing = false
-    @State private var loaded = false
-    @State private var busy = false
+    @State private var probe: Task<Void, Never>?
+    private var canReuse: Bool { editing != nil }
+    private var incomplete: Bool {
+        loading || busy || base.trimmed.isEmpty || model.trimmed.isEmpty || (key.trimmed.isEmpty && !canReuse)
+    }
     private var preset: ModelPreset? {
         guard let address = try? ModelCredential.normalize(base) else { return nil }
         return ModelPreset.match(base: address, model: model.trimmed)
     }
-    private func select(_ choice: ModelPreset?) {
-        base = choice?.base ?? ""; model = choice?.model ?? ""
-        key = ""; thinking = false; issue = nil; feedback = nil
+    private func fill(_ profile: ModelProfile?) {
+        editing = profile
+        name = profile?.name ?? ""
+        base = profile?.choice.base ?? ModelPreset.deepSeek.base
+        model = profile?.choice.model ?? ModelPreset.deepSeek.model
+        thinking = profile?.choice.thinking ?? false
+        prompt = profile?.choice.prompt ?? ""
+        key = ""; feedback = nil; issue = nil
     }
-    private func input(_ value: Binding<String>, address: Bool = false) -> Binding<String> {
-        Binding(get: { value.wrappedValue }, set: { text in
-            guard value.wrappedValue != text else { return }
-            if address { key = "" }
-            value.wrappedValue = text
-            if preset == nil { thinking = false }
-            feedback = nil; issue = nil
-        })
+    private func select(_ provider: ModelPreset?) {
+        base = provider?.base ?? ""; model = provider?.model ?? ""
+        thinking = false; feedback = nil; issue = nil
     }
-    @ViewBuilder private var thinkingOptions: some View {
-        if let preset {
-            Section {
+    private var saved: some View {
+        Section {
+            HStack {
+                Picker("已保存", selection: Binding(get: { editing?.id }, set: { id in
+                    if let id { change(.select(id)) } else { fill(nil) }
+                })) {
+                    ForEach(profiles) { profile in Text(verbatim: profile.name).tag(Optional(profile.id)) }
+                    Text("新增配置").tag(String?.none)
+                }.pickerStyle(.menu)
+                Button { fill(nil) } label: {
+                    Image(systemName: "plus.circle.fill").font(.title2).frame(width: 40, height: 40)
+                }.buttonStyle(.borderless).accessibilityLabel("新增配置").disabled(editing == nil)
+            }
+            LabeledContent("配置名称") {
+                TextField(model.isEmpty ? "未命名" : model, text: $name)
+                    .multilineTextAlignment(.trailing).accessibilityIdentifier("profile.name")
+            }
+        }.disabled(busy)
+    }
+    private var service: some View {
+        Section {
+            Picker("服务商", selection: Binding(get: { preset }, set: { select($0) })) {
+                Text("自定义").tag(ModelPreset?.none)
+                ForEach(ModelPreset.allCases, id: \.self) { option in Text(option.rawValue).tag(Optional(option)) }
+            }
+            LabeledContent("API 地址") {
+                TextField("接口地址", text: Binding(get: { base }, set: {
+                    if base != $0 { base = $0; if preset == nil { thinking = false } }
+                }), axis: .vertical).keyboardType(.URL).multilineTextAlignment(.trailing)
+            }
+            LabeledContent("模型 ID") {
+                TextField("模型 ID", text: $model, axis: .vertical).multilineTextAlignment(.trailing)
+                    .onChange(of: model) { _,_ in if preset == nil { thinking = false } }
+            }
+            LabeledContent("API Key") {
+                SecureField(canReuse ? "••••••••" : "输入密钥", text: $key)
+                    .multilineTextAlignment(.trailing).keyboardType(.asciiCapable).privacySensitive()
+            }
+            if let preset {
                 if preset == .gemini {
                     Picker("思考强度", selection: $thinking) {
                         Text("最低").tag(false); Text("中等").tag(true)
                     }
-                } else {
-                    Toggle("深度思考", isOn: $thinking)
-                }
-            } footer: {
-                Text(preset == .gemini
-                     ? "Gemini 不支持完全关闭思考，默认使用最低强度。中等强度可能更慢、费用更高。已启用 JSON 输出。"
-                     : "默认关闭，适合日常批量解读。开启后可能更慢、消耗更多 Token。两种模式均使用 JSON 输出。")
+                } else { Toggle("深度思考", isOn: $thinking) }
             }
-            .disabled(busy)
-            .onChange(of: thinking) { _,_ in feedback = nil; issue = nil }
-        }
+        }.disabled(busy)
     }
     var body: some View {
         Form {
-            Section {
-                if let current = store.model {
-                    LabeledContent("已保存", value: current.model)
-                    if let saved = current.preset {
-                        LabeledContent(saved == .gemini ? "已存思考强度" : "已存深度思考", value: saved.modeLabel(thinking: current.thinking))
-                    }
-                    Text(verbatim: current.endpoint).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                } else { Label("尚未配置，AI 已关闭", systemImage: "sparkles") }
-            } footer: { Text("基础功能不需要模型。只有主动测试、解读或重试，才会直连你的服务商。知更鸟不提供密钥或额度。") }
-            Section {
-                Picker("服务商", selection: Binding(get: { preset }, set: { select($0) })) {
-                    Text("自定义").tag(ModelPreset?.none)
-                    ForEach(ModelPreset.allCases, id: \.self) { option in
-                        Text(option.rawValue).tag(Optional(option))
-                    }
-                }
-                VStack(alignment:.leading,spacing:6) {
-                    Text("API 基础地址").font(.caption).foregroundStyle(.secondary)
-                    TextField("https://api.example.com/v1", text:input($base, address: true),axis:.vertical)
-                        .keyboardType(.URL)
-                }
-                VStack(alignment:.leading,spacing:6) {
-                    Text("模型 ID").font(.caption).foregroundStyle(.secondary)
-                    TextField("填写服务商提供的模型名称",text:input($model),axis:.vertical).font(.body.monospaced())
-                }
-                VStack(alignment:.leading,spacing:6) {
-                    Text("API Key").font(.caption).foregroundStyle(.secondary)
-                    SecureField("粘贴服务商密钥，不含 Bearer",text:input($key))
-                        .textContentType(nil).keyboardType(.asciiCapable).privacySensitive()
-                }
-            } header: { Text("模型服务") }
-              footer: {
-                Text(canUseSaved ? "地址不变时可留空沿用已保存的密钥。" : "请核实服务商地址。更换地址后需重新输入密钥。")
-                if preset == nil { Text("自定义接口或模型使用服务商默认的思考模式，不附加预设专用参数。") }
-            }
-            .disabled(busy)
-            thinkingOptions
-            Section {
-                TextField("例如：先概括需要回复的事项，再列出明确的时间要求。", text: input($prompt), axis: .vertical)
-                    .lineLimit(3...8).privacySensitive().disabled(busy)
-                Text("\(prompt.unicodeScalars.count) / 2,000").font(.caption).foregroundStyle(.secondary)
-            } header: { Text("自定义补充提示词 · 可选") }
-              footer: { Text("用于调整摘要风格与重点，不能更改输出格式或隐私规则。会随测试及解读发送，请勿填写私人信息。") }
-            Section {
-                if let issue { Label(issue,systemImage:"exclamationmark.triangle.fill").foregroundStyle(.orange).font(.subheadline) }
-                if let feedback { Label(feedback,systemImage:"checkmark.circle.fill").foregroundStyle(.green).font(.subheadline) }
-                if probe != nil {
-                    HStack { ProgressView(); Text("正在测试…"); Spacer(); Button("取消") { probe?.cancel() } }
-                } else {
-                    Button("测试连接") { test() }.disabled(incomplete || store.batch.running || store.testing)
-                }
-                Button("保存到本机钥匙串") { save(remove: false) }.disabled(incomplete)
-            } footer: { Text("测试使用当前配置、提示词和固定示例，不发送真实通知，不保存草稿，可能收费。保存不会联网，修改配置将停止当前批次。") }
-            if store.model != nil {
+            if loading { ProgressView() }
+            else {
+                saved
+                service
                 Section {
-                    Button("移除配置并关闭 AI", role: .destructive) { removing = true }.disabled(busy)
-                } footer: { Text("删除密钥不会清除已有解读。可在设置中单独清除解读。") }
-            }
-        }.scrollDismissesKeyboard(.interactively).navigationTitle("AI 模型配置").navigationBarTitleDisplayMode(.inline)
-        .textInputAutocapitalization(.never).autocorrectionDisabled()
-        .onAppear {
-            if !loaded {
-                if let saved = store.model {
-                    base = saved.base; model = saved.model
-                    prompt = saved.prompt ?? ""; thinking = saved.thinking
-                } else { select(.deepSeek) }
-                loaded = true
+                    TextField("补充提示词", text: $prompt, axis: .vertical)
+                        .lineLimit(3...8).privacySensitive().disabled(busy)
+                }
+                Section {
+                    if let issue { Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                    if let feedback { Label(feedback, systemImage: "checkmark.circle").foregroundStyle(.green) }
+                    if probe != nil {
+                        HStack { ProgressView(); Text("正在测试…"); Spacer(); Button("取消") { probe?.cancel() } }
+                    } else {
+                        Button("测试连接") { test() }.disabled(incomplete || store.batch.running || store.testing)
+                    }
+                }
+                if editing != nil {
+                    Section { Button("删除配置", role: .destructive) { removing = true }.disabled(busy) }
+                }
             }
         }
+        .navigationTitle("AI 模型配置").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button { change(.save) } label: { Image(systemName: "checkmark") }
+                    .accessibilityLabel("保存配置").disabled(incomplete)
+            }
+        }
+        .scrollDismissesKeyboard(.interactively).textInputAutocapitalization(.never).autocorrectionDisabled()
+        .task {
+            guard loading else { return }
+            do {
+                profiles = try await store.library.profiles()
+                fill(profiles.first); loading = false
+            } catch { store.issue = LocalStore.message(error); dismiss() }
+        }
+        .onChange(of: [base, model, key, String(thinking)]) { _, _ in feedback = nil; issue = nil }
         .onDisappear { key = ""; probe?.cancel() }
         .onChange(of: phase) { _, value in if value == .background { key = ""; probe?.cancel() } }
-        .alert("删除本机保存的模型配置和密钥？", isPresented: $removing) {
-            Button("删除", role: .destructive) { save(remove: true) }; Button("取消", role: .cancel) {}
+        .alert("删除配置“\(editing?.name ?? "")”？", isPresented: $removing) {
+            Button("删除", role: .destructive) { if let editing { change(.delete(editing.id)) } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if let next = profiles.dropFirst().first { Text("将切换至“\(next.name)”，保留已有解读。") }
+            else { Text("保留已有解读。再次解读前需要添加配置。") }
+        }
+    }
+    private enum Change { case save, select(String), delete(String) }
+    private func change(_ action: Change) {
+        guard !busy else { return }
+        busy = true; issue = nil; feedback = nil
+        Task {
+            defer { busy = false }
+            do {
+                switch action {
+                case .save:
+                    let config = try await store.library.draft(base: base, model: model, key: key, prompt: prompt,
+                                                               thinking: thinking, editing: editing?.id)
+                    store.runner.stop()
+                    try await store.library.saveProfile(config, name: name, replacing: editing?.id)
+                case .select(let id):
+                    store.runner.stop()
+                    try await store.library.selectProfile(id)
+                case .delete(let id):
+                    store.runner.stop()
+                    try await store.library.deleteProfile(id)
+                }
+                key = ""
+                await store.load(scan: false)
+                profiles = try await store.library.profiles()
+                fill(profiles.first)
+                if case .save = action { dismiss() }
+            } catch { issue = LocalStore.message(error) }
         }
     }
     private func test() {
         guard !busy, !store.testing, !store.batch.running else { return }
         busy = true; store.testing = true; issue = nil; feedback = nil
-        let fields = (base,model,key,prompt,thinking)
         probe = Task {
             defer { busy = false; store.testing = false; probe = nil }
             do {
-                let config = try await store.library.draft(base: fields.0, model: fields.1, key: fields.2, prompt: fields.3, thinking: fields.4)
+                let config = try await store.library.draft(base: base, model: model, key: key, prompt: "",
+                                                           thinking: thinking, editing: editing?.id)
                 try Task.checkCancellation()
                 try await store.library.testConnection(config)
-                if !Task.isCancelled, fields == (base,model,key,prompt,thinking) { feedback = "连接成功，示例解读通过校验。" }
-            } catch {
-                if !Task.isCancelled { issue = LocalStore.message(error) }
-            }
-        }
-    }
-    private func save(remove: Bool) {
-        busy = true; issue = nil; feedback = nil
-        Task {
-            defer { key = ""; busy = false }
-            do {
-                let config = remove ? nil : try await store.library.draft(base: base, model: model, key: key, prompt: prompt, thinking: thinking)
-                try await store.configure(config)
-                if remove { select(.deepSeek); prompt = "" }
-                feedback = remove ? "已移除。" : "已保存在本机，未联网。可到简报发起批量解读。"
-            } catch { issue = LocalStore.message(error) }
+                if !Task.isCancelled { feedback = "连接成功。" }
+            } catch { if !Task.isCancelled { issue = LocalStore.message(error) } }
         }
     }
 }

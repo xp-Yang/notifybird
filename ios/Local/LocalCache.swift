@@ -59,8 +59,8 @@ final class InboxCache {
     func failed(_ input: ReadingInput) {
         days[input.day]?.failed.insert(input.group)
     }
-    func wrote(_ reading: SavedReading, replacing: Bool) {
-        writes += replacing ? 2 : 1
+    func wrote(_ reading: SavedReading) {
+        writes += 1
         replacements[reading.group] = reading
     }
     func day(_ d: Int, load: () throws -> DailyPage) rethrows -> DailyPage {
@@ -168,9 +168,9 @@ extension LocalVault {
                 page.intake.trial?.include(e, in: &page.progress)
             }
         }
-        try execute("SELECT threads,apps,reports,versions FROM totals WHERE n=1") { row in
+        try execute("SELECT threads,apps,reports FROM totals WHERE n=1") { row in
             page.threads = Int(sqlite3_column_int64(row,0)); page.apps = Int(sqlite3_column_int64(row,1))
-            page.reports = Int(sqlite3_column_int64(row,2)); page.versionCount = Int(sqlite3_column_int64(row,3))
+            page.reports = Int(sqlite3_column_int64(row,2))
         }
         pages.patch(additions, scope: &page.scope)
         return page

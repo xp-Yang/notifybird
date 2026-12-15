@@ -10,11 +10,30 @@ private func require(_ value: Bool, line: Int = #line) {
 private func rejects(_ operation: () throws -> Void, line: Int = #line) {
     do { try operation(); fatalError("Unexpected success on line \(line)") } catch {}
 }
+// Whole-database assertions belong to tests; the app reads paged entries or a single day.
+private struct Snapshot {
+    let entries: [Entry]
+    let readings: [String: SavedReading]
+    let intake: IntakeLog
+    let retention: Retention
+}
+private extension LocalVault {
+    func snapshot(today: Int = InboxDay.number()) throws -> Snapshot {
+        try transaction {
+            let policy = try retention()
+            try expire(policy, today: today)
+            let entries: [Entry] = try rows("SELECT id,data FROM entry", [], "entry")
+            let saved: [SavedReading] = try rows("SELECT id,data FROM reading", [], "reading")
+            return Snapshot(entries: entries.sorted(by: Entry.newer),
+                            readings: Dictionary(uniqueKeysWithValues: saved.map { ($0.group, $0) }),
+                            intake: try intake(), retention: policy)
+        }
+    }
+}
+
 private struct TestVector: Decodable {
     struct Expected: Decodable {
         let sender, kind: String
-        let hidden: Bool
-        let excerpt: String?
     }
     let input: LocalEvent
     let expected: Expected
@@ -28,14 +47,14 @@ private final class MemoryKey: ModelKeyStorage, @unchecked Sendable {
 private let answer = Reading(summary: "确认评审时间。", evidence: "评审时间", emotions: [.init(label: "期待", percent: 100)], need: nil, thought: nil)
 private actor ModelSpy {
     var requests = [[String]]()
-    var suspended: CheckedContinuation<Reading, Never>?
+    var suspended: CheckedContinuation<String, Never>?
     var waiting: CheckedContinuation<Void, Never>?
-    func call(_ lines: [String]) async throws -> Reading {
+    func call(_ lines: [String]) async throws -> String {
         requests.append(lines)
         switch requests.count {
-        case 1: return answer
+        case 1: return answer.summary
         case 2: throw LocalIssue.network
-        case 3: return Reading(summary: "内容错误", evidence: "捏造的引文", emotions: [], need: nil, thought: nil)
+        case 3: return ""
         default:
             return await withCheckedContinuation { reply in
                 suspended = reply
@@ -46,7 +65,7 @@ private actor ModelSpy {
     func waitForRequest() async {
         if suspended == nil { await withCheckedContinuation { waiting = $0 } }
     }
-    func finish() { suspended?.resume(returning: answer); suspended = nil }
+    func finish() { suspended?.resume(returning: answer.summary); suspended = nil }
 }
 
 @main struct Test {
@@ -62,18 +81,21 @@ private actor ModelSpy {
         try reusedSlots(dir)
         try acceptance(dir)
         try persistence(dir)
-        try versions(dir)
+        try replacement(dir)
         try retention(dir)
         try transfer(dir)
         try indexedPaging(dir)
         try indexedReadings(dir)
-        try migration(dir)
+        try integrity(dir)
         try boundaries()
         try presets()
+        try await scopedGroups(dir)
+        try await profiles(dir)
+        try allSources()
         try await thinkingDraft(dir)
         try await inference(dir)
         try pageDeltas(dir)
-        try collapseVersions(dir)
+        try rollback(dir)
         try await batches(dir)
     }
 
@@ -86,9 +108,9 @@ private actor ModelSpy {
             let v = try LocalEvent.decode(JSONEncoder().encode(row.input)).entry(source: .file, now: instant)
             let e = row.expected
             require(v.sender == e.sender && v.kind.rawValue == e.kind)
-            require(v.excerpt == e.excerpt && v.hidden == e.hidden)
+            require(ReadingInput([v])?.lines == [v.body])
             require(InboxDay.format(v.date, "yyyy-MM-dd") == "2026-05-29")
-            if v.hidden { require(v.body == "［敏感内容已过滤］" && v.title.isEmpty) }
+            require(v.body == row.input.body.trimmed && v.title == row.input.title.trimmed)
         }
         let original = try JSONEncoder().encode(list[0].input)
         var obj = try JSONSerialization.jsonObject(with: original) as! [String: Any]
@@ -98,30 +120,27 @@ private actor ModelSpy {
             obj[field] = old
         }
         for value in ["验\u{200b}证码 ABC", "短信动态码 ABCD", "１ ２ ３ ４ ５ ６", "password: test", "领取口令"] {
-            let e = try Entry.make(app: "微信", title: "敏感标题", body: value, source: .manual)
-            require(e.hidden && e.excerpt == nil && e.sender == "微信")
+            let e = try Entry.make(app: "微信", title: "敏感标题", body: value, source: .shortcut)
+            require(e.title == "敏感标题" && e.sender == "敏感标题" && e.body == value)
         }
-        print("PASS: shared v1 vectors, UTC+8, QQ prefixes, malformed fields and secret filtering")
+        print("PASS: shared v1 vectors, UTC+8, QQ prefixes, malformed fields and unmodified content")
     }
 
     static func summaries() throws {
         func entry(_ text: String) throws -> Entry {
-            try Entry.make(app: "微信", title: "同事", body: text, source: .manual)
+            try Entry.make(app: "微信", title: "同事", body: text, source: .shortcut)
         }
         let earlier = try entry("资料有更新。请确认评审时间。另有封邮件。")
         let latest = try entry("在楼下会合。")
-        let hidden = try entry("验证码：TEST")
+        let code = try entry("验证码：TEST")
         let duplicate = try entry("在楼下会合。")
-        let list = [hidden, latest, duplicate, earlier]
-        let digest = LocalDigest(list)
-        require(digest.total == 4 && digest.hidden == 1)
-        require(digest.overview.contains("已过滤 1 条"))
+        let list = [code, latest, duplicate, earlier]
         let excerpts = LocalDigest.excerpts(list)
-        require(excerpts.map(\.id) == [latest.id, earlier.id])
-        require(excerpts[0].text == latest.body && excerpts[1].text == earlier.body)
+        require(excerpts.map(\.id) == [code.id, latest.id])
+        require(excerpts[0].text == code.body && excerpts[1].text == latest.body)
         require(LocalDigest.excerpts([latest, duplicate]).count == 1)
-        require(LocalDigest.excerpts([hidden]).isEmpty)
-        print("PASS: offline excerpts follow arrival order, coalesce repeats and omit hidden content")
+        require(LocalDigest.excerpts([latest,duplicate,earlier]).last?.id == earlier.id)
+        print("PASS: offline excerpts follow arrival order, coalesce repeats and retain unmasked content")
     }
 
     static func sourceFields(_ dir: URL) throws {
@@ -158,7 +177,7 @@ private actor ModelSpy {
         let sources = try db.sources()
         require(sources.apps["独立资讯"]?.count == 2 && sources.apps["微信"]?.count == 1)
         require(try Entry.parse(app: "独立资讯", notification: "微信\n" + article, source: .shortcut).app == "独立资讯")
-        print("PASS: dynamic source default, app/title/body, same content in two apps, empty title, multiline body, legacy mode and missed placeholders")
+        print("PASS: dynamic source default, app/title/body, same content in two apps, empty title, multiline body, template mode and missed placeholders")
     }
 
     static func senderEnvelope(_ dir: URL) throws {
@@ -184,7 +203,7 @@ private actor ModelSpy {
         try stage("notify-bird-4.TXT", "Discord\n备用标题\n\n需要单独保留。\n#")
         try stage("notify-bird-5.txt", "Telegram\n\n\n第一段\n第二段\n#")
         try stage("notify-bird-6.txt", "抖音\n\n动态作者\n新发布的内容。\n#")
-        try stage("notify-bird-7.txt", "微信\n私密标题\n验证码 123456\n不要保存这条正文。\n#")
+        try stage("notify-bird-7.txt", "微信\n私密标题\n验证码 123456\n合成保留正文。\n#")
         try stage("知更鸟-兼容.txt", "微信\n原始标题\n原始第一行\n第二行\n#知更鸟结束")
         let first = try drop.collect(into: db)
         require(try first.imported == 9 && first.failed == 0 && !drop.hasCandidates())
@@ -199,7 +218,7 @@ private actor ModelSpy {
         require(entries.contains { $0.sender == "备用标题" && $0.body == "需要单独保留。" })
         require(entries.contains { $0.sender == "Telegram" && $0.title.isEmpty && $0.body == "第一段\n第二段" })
         require(entries.contains { $0.sender == "动态作者" && $0.title.isEmpty })
-        require(entries.contains { $0.hidden && $0.title.isEmpty && $0.sender == "微信" && $0.excerpt == nil })
+        require(entries.contains { $0.title == "私密标题" && $0.sender == "验证码 123456" && $0.body == "合成保留正文。" })
         require(entries.contains { $0.sender == "原始标题" && $0.body == "原始第一行\n第二行" })
         require(try db.overview().apps == 6 && db.messageCount(chat.thread) == 1)
         let persisted = try Data(contentsOf: path)
@@ -222,7 +241,7 @@ private actor ModelSpy {
         require(try fm.contentsOfDirectory(atPath: folder.path).count == 8)
         try drop.purge()
         require(fm.fileExists(atPath: ignore.path) && fm.fileExists(atPath: other.path))
-        print("PASS: notify-bird TXT, App/title/sender/body, six sources, multiline and blank fields, redaction, legacy framing, replay and invalid-file isolation")
+        print("PASS: notify-bird TXT, App/title/sender/body, six sources, multiline and blank fields, original text, template framing, replay and invalid-file isolation")
     }
 
     static func ingestion(_ dir: URL) throws {
@@ -298,17 +317,18 @@ private actor ModelSpy {
         let folder = try LocalVault.folder(dir.appendingPathComponent("slots", isDirectory: true))
         let drop = LocalDrop(folder: folder)
         let date = InboxDay.start(InboxDay.number())
-        let name = "知更鸟-测试01-2.txt", fileID = "file-" + name.digest
+        let name = "知更鸟-测试01-2.txt"
         let file = folder.appendingPathComponent(name)
         func stage(_ body: String, _ seconds: Double = 0) throws {
             try Data("微信\n小西\n\(body)\n#知更鸟结束".utf8).write(to: file, options: .withoutOverwriting)
             try FileManager.default.setAttributes([.modificationDate: date.addingTimeInterval(seconds)], ofItemAtPath: file.path)
         }
         let original = "请回复评审时间。"
-        let old = try Entry.make(app: "微信", title: "小西", body: original, source: .file, date: date, id: fileID)
-        try db.add(old)
-        let input = ReadingInput([old])!
-        try db.store(answer, for: input, revision: "sample-model")
+        try stage(original)
+        require(try drop.collect(into: db).imported == 1)
+        let first = try db.snapshot().entries[0]
+        let fileID = first.id, input = ReadingInput([first])!
+        try db.store(answer, for: input)
         let before = try db.snapshot()
         try stage(original)
         require(try drop.collect(into: db).duplicate == 1)
@@ -321,7 +341,7 @@ private actor ModelSpy {
         require(try drop.collect(into: reopened).duplicate == 1)
         let after = try reopened.snapshot()
         require(after.entries.count == 3 && after.entries.contains(before.entries[0]))
-        require(after.readings[input.group]?.basis == [fileID] && after.readings[input.group]?.revision == "sample-model")
+        require(after.readings[input.group]?.basis == [fileID])
         try db.delete(fileID)
         try stage(original)
         require(try drop.collect(into: db).duplicate == 1)
@@ -331,16 +351,16 @@ private actor ModelSpy {
             try stage(value, 3)
             require(try drop.collect(into: db).imported == 1)
         }
-        let hidden = try db.snapshot().entries.filter(\.hidden)
-        require(hidden.count == 2 && hidden[0].id != hidden[1].id)
+        let codes = try db.snapshot().entries.filter { $0.body.hasPrefix("验证码 ") }
+        require(codes.count == 2 && codes[0].id != codes[1].id)
         let raw = try Data(contentsOf: path)
         for literal in [name, original, "123456", "654321"] { require(raw.range(of: Data(literal.utf8)) == nil) }
-        print("PASS: reused TXT slots, matching timestamps, repeat text, file IDs/readings, replays and filtered inputs")
+        print("PASS: reused TXT slots, matching timestamps, repeat text, file IDs/readings, replays and retained code inputs")
     }
 
     static func acceptance(_ dir: URL) throws {
         let key = SymmetricKey(size: .bits256)
-        let path = dir.appendingPathComponent("upgrade.sqlite3")
+        let path = dir.appendingPathComponent("collection.sqlite3")
         let folder = try LocalVault.folder(dir.appendingPathComponent("run", isDirectory: true))
         let drop = LocalDrop(folder: folder)
         let vault = try LocalVault(url: path, key: key)
@@ -377,11 +397,11 @@ private actor ModelSpy {
         require(try drop.collect(into: vault).duplicate == 1)
         try drop.collect(into: vault).problems.forEach { _ in fatalError() }
         let later = try LocalVault(url: path, key: key)
-        for (i, source) in [(1, EntrySource.shortcut), (2, .shortcut), (3, .manual)] {
+        for (i, source) in [(1, EntrySource.shortcut), (2, .shortcut), (3, .archive)] {
             try later.add(Entry.make(app: "QQ", title: "朋友", body: "朋友：" + round.text(i), source: source))
         }
         let summary = try later.snapshot()
-        let progress = round.count(summary.entries)
+        let progress = try later.overview().progress
         require(summary.intake.trial == round && summary.intake.latestBatch?.duplicate == 1)
         require(summary.intake.lastFile != nil && summary.intake.files == 1 && summary.intake.actions == 2)
         require(progress.unique == [1,2] && progress.duplicates == 1 && progress.files == 1 && progress.direct == 2)
@@ -390,42 +410,42 @@ private actor ModelSpy {
         try later.clear()
         let reset = try later.snapshot().intake
         require(reset.lastFile == nil && reset.trial == nil && reset.probe == nil && reset.latestBatch == nil)
-        print("PASS: template test token, 100 encrypted probes, retry cap, stale deletion protection, real-vs-manual counts and durable encrypted diagnostics")
+        print("PASS: template test token, 100 encrypted probes, retry cap, stale deletion protection, automatic-vs-archive counts and durable encrypted diagnostics")
     }
 
     static func persistence(_ dir: URL) throws {
-        let db = try LocalVault(url: dir.appendingPathComponent("history.db"), key: SymmetricKey(size: .bits256))
+        let db = try LocalVault(url: dir.appendingPathComponent("persistence.db"), key: SymmetricKey(size: .bits256))
         let start = InboxDay.start(InboxDay.number())
         let items = try (0..<75).map { i in
-            try Entry.make(app: "微信", title: "小西", body: "请回复评审时间。第\(i)次讨论。", source: .manual, date: start.addingTimeInterval(Double(i)))
+            try Entry.make(app: "微信", title: "小西", body: "请回复评审时间。第\(i)次讨论。", source: .shortcut, date: start.addingTimeInterval(Double(i)))
         }
         for e in items { try db.add(e) }
         let frozen = ReadingInput(Array(items.prefix(49)))!
         require(frozen.shortened && frozen.lines.count == 48 && frozen.lines.first == items.first?.body && frozen.lines.last == items[48].body)
-        try db.store(answer, for: frozen, revision: "a")
+        try db.store(answer, for: frozen)
         let saved = try db.snapshot().readings[frozen.group]!
-        let disk = try Data(contentsOf: dir.appendingPathComponent("history.db"))
+        let disk = try Data(contentsOf: dir.appendingPathComponent("persistence.db"))
         for raw in ["小西", frozen.group.digest, answer.summary, answer.evidence] {
             require(disk.range(of: Data(raw.utf8)) == nil)
         }
         require(saved.remaining(in: ReadingInput(items)!) == 26)
-        try db.store(answer, for: frozen, revision: "a")
+        try db.store(answer, for: frozen)
         let last = items.last!
         try db.delete(last.id)
         require(try db.snapshot().readings.count == 1)
         rejects { try db.check(ReadingInput(items)!) }
         try db.delete(items[0].id)
         require(try db.snapshot().readings.isEmpty)
-        rejects { try db.store(answer, for: frozen, revision: "a") }
+        rejects { try db.store(answer, for: frozen) }
         let now = InboxDay.number()
-        try db.applyRetention(RetentionChange(.days30, in: db.snapshot(), today: now))
+        try db.applyRetention(db.preview(.days30, today: now))
         require(try db.snapshot(today: InboxDay.number()+29).entries.count == 73)
         require(try db.snapshot(today: InboxDay.number()+30).entries.isEmpty)
         print("PASS: even sampling, old reading retention, source withdrawal and 30-day expiry")
     }
 
-    static func versions(_ dir: URL) throws {
-        let key = SymmetricKey(size: .bits256), path = dir.appendingPathComponent("versions.db")
+    static func replacement(_ dir: URL) throws {
+        let key = SymmetricKey(size: .bits256), path = dir.appendingPathComponent("replacement.db")
         let db = try LocalVault(url: path, key: key)
         let stamp = InboxDay.start(InboxDay.number())
         let items = try (0..<4).map { n in
@@ -434,40 +454,34 @@ private actor ModelSpy {
         }
         let other = try Entry.make(app: "微信", title: "乙", body: "请确认评审时间。", source: .shortcut, date: stamp)
         try db.add(other)
-        try db.store(answer, for: ReadingInput([other])!, revision: "other")
+        try db.store(answer, for: ReadingInput([other])!)
         for (index, item) in items.enumerated() {
             try db.add(item)
             if index == 3 { break }
             let input = ReadingInput(Array(items.prefix(index + 1)))!
-            try db.store(answer, for: input, revision: "r-\(index)", model: "demo-local", now: stamp)
-            try db.store(answer, for: input, revision: "r-\(index)", model: "demo-local", now: stamp)
+            try db.store(Reading.display("初次解读"), for: input, now: stamp)
+            try db.store(answer, for: input, now: stamp)
         }
         let reopened = try LocalVault(url: path, key: key)
         let current = try reopened.snapshot()
         let all = ReadingInput(items)!, group = all.group
-        let history = current.history[group]!
-        require(current.readings.count == 2 && current.versionCount == 2 && current.readings[group] == history.first)
-        require(history.map(\.revision) == ["r-2"] && Set(history.map(\.id)).count == 1)
-        require(history.map(\.included) == [3] && history.compactMap { $0.remaining(in: all) } == [1])
-        require(history.allSatisfy { $0.model == "demo-local" })
+        let saved = current.readings[group]!
+        require(current.readings.count == 2 && saved.result == answer)
+        require(saved.included == 3 && saved.remaining(in: all) == 1)
         let data = try Data(contentsOf: path)
-        for literal in ["demo-local", answer.summary, answer.evidence, group] { require(data.range(of: Data(literal.utf8)) == nil) }
+        for literal in [answer.summary, answer.evidence, group] { require(data.range(of: Data(literal.utf8)) == nil) }
         try reopened.delete(items[1].id)
         let fallback = try reopened.snapshot()
-        require(fallback.history[group] == nil && fallback.readings[group] == nil)
-        require(fallback.versionCount == 1 && fallback.readings[other.reportID] != nil)
+        require(fallback.readings[group] == nil)
+        require(fallback.readings.count == 1 && fallback.readings[other.reportID] != nil)
         let next = ReadingInput([items[0], items[2], items[3]])!
-        try reopened.store(answer, for: next, revision: "after-delete")
-        require(try reopened.snapshot().versionCount == 2)
-        try reopened.clearReadings()
-        let empty = try reopened.snapshot()
-        require(empty.entries.count == 4 && empty.readings.isEmpty && empty.history.isEmpty)
-        try reopened.store(answer, for: next, revision: "new")
-        require(try reopened.snapshot(today: all.day + 730).versionCount == 1)
-        try reopened.applyRetention(RetentionChange(.days30, in: reopened.snapshot(), today: all.day))
-        require(try reopened.snapshot(today: all.day + 29).versionCount == 1)
-        require(try reopened.snapshot(today: all.day + 30).history.isEmpty)
-        print("PASS: atomic encrypted replacement, commit order, offline counts, targeted deletion, no fallback, reset and expiry")
+        try reopened.store(answer, for: next)
+        require(try reopened.snapshot().readings.count == 2)
+        require(try reopened.snapshot(today: all.day + 730).readings.count == 2)
+        try reopened.applyRetention(reopened.preview(.days30, today: all.day))
+        require(try reopened.snapshot(today: all.day + 29).readings.count == 2)
+        require(try reopened.snapshot(today: all.day + 30).readings.isEmpty)
+        print("PASS: atomic encrypted replacement, offline counts, targeted deletion and expiry")
     }
 
     static func retention(_ dir: URL) throws {
@@ -487,7 +501,7 @@ private actor ModelSpy {
             try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: json.path)
         }
         func choose(_ policy: Retention) throws {
-            let change = RetentionChange(policy, in: try db.snapshot(), today: today)
+            let change = try db.preview(policy, today: today)
             try db.applyRetention(change, today: today)
         }
         try stage()
@@ -496,19 +510,19 @@ private actor ModelSpy {
         require(first.retention == .forever && first.entries.count == 2)
         for n in 1...2 {
             let input = ReadingInput(Array(first.entries.prefix(n)))!
-            try db.store(answer, for: input, revision: "old-\(n)", now: now)
+            try db.store(answer, for: input, now: now)
         }
         let reopened = try LocalVault(url: url, key: key)
         let future = try reopened.snapshot(today: today + 3650)
-        require(future.retention == .forever && future.versionCount == 1 && future.entries == first.entries)
+        require(future.retention == .forever && future.readings.count == 1 && future.entries == first.entries)
         for policy in Retention.allCases where policy != .forever {
             let start = today - policy.rawValue + 1
             require(policy.includes(start, today: today) && !policy.includes(start - 1, today: today))
         }
         // Previewing/abandoning an option must not change any data. A new
         // expired record or a midnight rollover invalidates the confirmation.
-        let change = RetentionChange(.week, in: future, today: today)
-        require(change.entries == 2 && change.versions == 1)
+        let change = try db.preview(.week, today: today)
+        require(change.entries == 2 && change.reports == 1)
         rejects { try db.applyRetention(change, today: today + 1) }
         let boundary = try Entry.make(app: "QQ", title: "讨论", body: "评审时间待定。", source: .shortcut,
                                       date: InboxDay.start(today - 6))
@@ -517,12 +531,12 @@ private actor ModelSpy {
         try reopened.add(boundary); try reopened.add(outside)
         rejects { try db.applyRetention(change) }
         let still = try db.snapshot()
-        require(still.retention == .forever && still.entries.count == 4 && still.versionCount == 1)
-        let plan = RetentionChange(.week, in: still, today: today)
-        require(plan.entries == 3 && plan.versions == 1)
+        require(still.retention == .forever && still.entries.count == 4 && still.readings.count == 1)
+        let plan = try db.preview(.week, today: today)
+        require(plan.entries == 3 && plan.reports == 1)
         try db.applyRetention(plan)
         let limited = try LocalVault(url: url, key: key).snapshot()
-        require(limited.retention == .week && limited.entries == [boundary] && limited.history.isEmpty)
+        require(limited.retention == .week && limited.entries == [boundary] && limited.readings.isEmpty)
         rejects { try reopened.add(outside) }
         rejects { try reopened.check(ReadingInput(first.entries)!) }
         try stage()
@@ -535,7 +549,6 @@ private actor ModelSpy {
         require(try drop.collect(into: reopened, now: now).imported == 2)
         require(try db.snapshot(today: today + 365).entries.count == 3)
         try choose(.days90)
-        try db.clearReadings()
         require(try db.snapshot().retention == .days90)
         try db.clear()
         require(try reopened.snapshot().retention == .forever)
@@ -548,17 +561,20 @@ private actor ModelSpy {
         let stamp = InboxDay.start(InboxDay.number()).addingTimeInterval(0.123)
         let local = try Entry.make(app: "微信", title: "本地", body: "确认评审时间。", source: .shortcut, date: stamp)
         try db.add(local)
-        try db.store(answer, for: ReadingInput([local])!, revision: "local")
+        try db.store(answer, for: ReadingInput([local])!)
         func record(_ id: String, _ text: String, sender: String = "样例发送者", days: Int = 0) -> ArchiveNotice {
             ArchiveNotice(id: id.digest, time_ms: Int64((stamp.timeIntervalSince1970 * 1000).rounded()) - Int64(days)*86400000,
                          app: "微信", title: "会议通知", subtitle: "", body: text, sender: sender)
         }
         let before = try db.snapshot()
-        let sample = [record("a","相同的内容。"),record("b","相同的内容。"),record("c",""),record("d","验证码 123456"),record("e","旧消息。",days:400)]
+        let sample = [record("a","相同的内容。"),record("b","相同的内容。"),record("c",""),record("d","验证码 123456",sender:"订单 1234567"),record("e","旧消息。",days:400)]
         let sender = ArchiveTransfer.PrivateKey(), receiver = ArchiveTransfer.PrivateKey()
         let pin = ArchiveTransfer.fingerprint(sender.publicKey.rawRepresentation)
         func seal(_ rows: [ArchiveNotice]) throws -> Data {
-            try ArchiveTransfer.seal(JSONEncoder().encode(rows), sender: sender, recipient: receiver.publicKey.rawRepresentation)
+            let shared = try sender.sharedSecretFromKeyAgreement(with: receiver.publicKey)
+            let key = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data("notifybird.v1.transfer".utf8),
+                                                   sharedInfo: Data("archive-notices-only".utf8), outputByteCount: 32)
+            return sender.publicKey.rawRepresentation + (try AES.GCM.seal(JSONEncoder().encode(rows), using: key).combined!)
         }
         let packet = try seal(sample)
         func decode(_ data: Data) throws -> [Entry] {
@@ -571,22 +587,22 @@ private actor ModelSpy {
         rejects { _ = try ArchiveTransfer.decode(packet, recipient: .init(), expected: pin, now: .now) }
         let rows = try decode(packet)
         require(rows[0].sender == "样例发送者" && rows[0].body == rows[1].body && rows[0].id != rows[1].id)
-        require(rows[2].body == "会议通知" && rows[3].hidden && rows[4].day == local.day - 400)
+        require(rows[2].body == "会议通知" && rows[3].body == "验证码 123456" && rows[3].sender == "订单 1234567" && rows[4].day == local.day - 400)
         let digest = ArchiveTransfer.fingerprint(packet)
         let receipt = try db.importArchive(rows, digest: digest)
-        require(receipt.before == 1 && receipt.after == 6 && receipt.inserted == 5 && receipt.versions == 1)
+        require(receipt.before == 1 && receipt.after == 6 && receipt.inserted == 5 && receipt.reports == 1)
         let reopened = try LocalVault(url: url, key: key)
         let again = try reopened.importArchive(rows, digest: digest)
         require(again.matched == 5 && again.inserted == 0 && again.after == 6)
         let after = try reopened.snapshot()
-        require(after.intake == before.intake && after.history == before.history && after.entries.contains(local))
+        require(after.intake == before.intake && after.readings == before.readings && after.entries.contains(local))
         let changed = try decode(seal([record("new", "额外内容。"), record("a", "不应覆盖。")]))
         rejects { _ = try db.importArchive(changed, digest: digest) }
         require(try db.snapshot().entries == after.entries)
         try reopened.delete(rows[0].id)
         let replay = try db.importArchive(rows, digest: digest)
         require(replay.deleted == 1 && replay.inserted == 0 && replay.matched == 4)
-        let plan = RetentionChange(.days30, in: try db.snapshot(), today: InboxDay.number())
+        let plan = try db.preview(.days30, today: InboxDay.number())
         try db.applyRetention(plan)
         rejects { _ = try db.importArchive([changed[0],rows[4]], digest: digest) }
         require(try db.snapshot().entries.count == 4)
@@ -628,7 +644,10 @@ private actor ModelSpy {
         require(all.map(\.first) == rows.filter { expected[$0.thread]?.first == $0 })
         require(all.allSatisfy { $0.count == expected[$0.id]?.count })
         let sources = try db.sources()
-        require(sources.apps["测试来源"]?.count == rows.count && sources.overview == LocalDigest(rows).overview)
+        require(sources.apps["测试来源"]?.count == rows.count)
+        let counts = Dictionary(grouping: rows, by: \.kind)
+        let categories = Kind.allCases.compactMap { kind in counts[kind].map { "\(kind.rawValue) \($0.count) 条" } }
+        require(sources.overview == categories.joined(separator: " · "))
         let thread = all.first { $0.first.sender == "单独会话" }!.id
         var items = [Entry]()
         while items.count < 135 {
@@ -654,12 +673,12 @@ private actor ModelSpy {
         let changed = try db.overview()
         require(changed.total == rows.count - 2 && changed.latest == nil && changed.progress.unique.isEmpty)
         let external = try LocalVault(url: path, key: key)
-        let hidden = try Entry.make(app: "隐私样例", title: "验证码", body: "验证码 123456", source: .file, date: now)
-        try external.add(hidden, at: now)
+        let sampleCode = try Entry.make(app: "隐私样例", title: "验证码", body: "验证码 123456", source: .file, date: now)
+        try external.add(sampleCode, at: now)
         let updated = try db.overview()
-        require(updated.apps == 2 && updated.latest == hidden && updated.revision != changed.revision)
+        require(updated.apps == 2 && updated.latest == sampleCode && updated.revision != changed.revision)
         let plan = try db.preview(.week)
-        require(plan.entries == 1 && plan.versions == 0)
+        require(plan.entries == 1 && plan.reports == 0)
         try db.applyRetention(plan)
         let kept = try db.overview()
         require(kept.earliest == InboxDay.number(now) && kept.total == rows.count - 2)
@@ -680,48 +699,41 @@ private actor ModelSpy {
             let one = try Entry.make(app: "微信", title: "讨论组\(i)", body: "确认评审时间。", source: .shortcut, date: date)
             originals.append(one)
             try db.add(one)
-            try db.store(answer, for: ReadingInput([one])!, revision: "synthetic", now: date)
+            try db.store(answer, for: ReadingInput([one])!, now: date)
         }
         let second = try Entry.make(app: "微信", title: originals[0].title, body: "请准备补充资料。", source: .shortcut, date: date)
         try db.add(second)
         let group = second.reportID
-        try db.store(answer, for: ReadingInput([originals[0], second])!, revision: "synthetic", now: date)
+        try db.store(answer, for: ReadingInput([originals[0], second])!, now: date)
         db.releaseCache()
         let before = db.contentDecryptions, page = try db.overview()
-        require(page.versionCount == 43 && page.reports == 43 && db.contentDecryptions - before <= 41)
+        require(page.reports == 43 && db.contentDecryptions - before <= 41)
         db.releaseCache()
         let cold = db.contentDecryptions, daily = try db.daily(today)
         require(daily.readings[group]?.basis.count == 2 && daily.readings.count == 43)
         require(db.contentDecryptions - cold == 44 + 43)
         db.releaseCache()
         let direct = db.contentDecryptions
-        _ = try db.detail(group, includeVersions: false)
+        _ = try db.detail(group)
         require(db.contentDecryptions - direct == 2)
-        let list = try db.reports(after: nil), rest = try db.reports(after: list.last)
-        require(list.count == 40 && rest.count == 3 && Set((list + rest).map(\.id)).count == 43)
-        require(list.first?.count == 1 && list.first?.id == group)
-        let detail = try db.detail(group)
-        require(detail.entries.count == 2 && detail.history[group]?.map(\.basis.count) == [2])
+        require(try db.detail(group).count == 2)
         let previous = db.contentDecryptions
         _ = try db.detail(group)
         require(db.contentDecryptions == previous)
         try db.delete(second.id)
         let fallback = try db.detail(group)
-        require(fallback.entries == [originals[0]] && fallback.history[group]?.isEmpty == true)
+        require(fallback == [originals[0]])
         let summary = try db.overview()
-        require(summary.versionCount == 42 && summary.reports == 42)
+        require(summary.reports == 42)
         try db.delete(originals[0].id)
-        require(try db.overview().reports == 42 && db.detail(group).entries.isEmpty)
-        try db.clearReadings()
-        let cleared = try db.overview()
-        require(cleared.reports == 0 && cleared.versionCount == 0 && cleared.total == 42)
-        require(try db.reports(after: nil).isEmpty && db.daily(today).readings.isEmpty)
-        print("PASS: history pages, tie-breaks, selected report cache, indexed source revocation and no obsolete result resurrection")
+        require(try db.overview().reports == 42 && db.detail(group).isEmpty)
+        require(try db.daily(today).readings.count == 42)
+        print("PASS: daily reading count, on-demand messages, cache reuse, targeted revocation")
     }
 
-    static func migration(_ dir: URL) throws {
-        let key = SymmetricKey(size: .bits256), path = dir.appendingPathComponent("unindexed.db")
-        let item = try Entry.make(app: "测试来源", title: "识别甲", body: "索引回填测试。", source: .file)
+    static func integrity(_ dir: URL) throws {
+        let key = SymmetricKey(size: .bits256), path = dir.appendingPathComponent("integrity.db")
+        let item = try Entry.make(app: "测试来源", title: "识别甲", body: "密文校验测试。", source: .file)
         let sealed = try AES.GCM.seal(JSONEncoder().encode(item), using: key, authenticating: Data(("entry:" + item.id).utf8)).combined!
         func sql(_ text: String) throws -> Int {
             var ptr: OpaquePointer?, raw: OpaquePointer?
@@ -735,15 +747,10 @@ private actor ModelSpy {
             default: throw LocalIssue.storage
             }
         }
-        _ = try sql("CREATE TABLE entry(id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL)")
-        let hex = sealed.map { String(format: "%02x", $0) }.joined()
-        _ = try sql("INSERT INTO entry VALUES('\(item.id)',\(item.day),x'\(hex)'),('corrupt',0,x'0102')")
-        rejects { _ = try LocalVault(url: path, key: key) }
-        require(try sql("PRAGMA user_version") == 0 && sql("SELECT count(*) FROM entry") == 2)
-        require(try sql("SELECT count(*) FROM sqlite_master WHERE name='entry_ix'") == 0)
-        _ = try sql("DELETE FROM entry WHERE id='corrupt'")
         let db = try LocalVault(url: path, key: key)
-        require(try db.overview().groups.first?.first == item && sql("PRAGMA user_version") == 2)
+        try db.add(item)
+        let hex = sealed.map { String(format: "%02x", $0) }.joined()
+        require(try db.overview().groups.first?.first == item && sql("PRAGMA user_version") == 3)
         let second = try LocalVault(url: path, key: key)
         require(second.contentDecryptions == 0)
         _ = try db.overview()
@@ -754,13 +761,24 @@ private actor ModelSpy {
         _ = try sql("PRAGMA user_version=42")
         rejects { _ = try LocalVault(url: path, key: key) }
         require(try sql("PRAGMA user_version") == 42 && sql("SELECT count(*) FROM entry") == 1)
-        print("PASS: unindexed backfill rollback on corrupt ciphertext, idempotent reopen, cache tamper rejection and newer schema guard")
+        print("PASS: idempotent reopen, cache tamper rejection and newer schema guard")
     }
 
     static func boundaries() throws {
         let address = "https://api.example.org/v1"
-        for bad in ["http://api.example.org", "https://127.0.0.1", "https://gateway.local", "https://u@host.org", "https://foo.org:443", "https://a.org/%2e", address + "?key=x", address+"/../escape", address+"#token", address + "\nsecret"] {
+        for bad in ["", "http://", "file:///tmp/item", "https://[invalid"] {
             rejects { _ = try ModelCredential.normalize(bad) }
+        }
+        for (base, endpoint) in [
+            ("http://localhost:8080/v1/", "http://localhost:8080/v1/chat/completions"),
+            ("127.0.0.1:11434/v1", "http://127.0.0.1:11434/v1/chat/completions"),
+            ("http://[::1]:9000/chat/completions?x=1", "http://[::1]:9000/chat/completions?x=1"),
+            ("https://gateway.local:8443/proxy?x=1&y=a%2Fb", "https://gateway.local:8443/proxy/chat/completions?x=1&y=a%2Fb"),
+            ("https://127.0.0.1:443/abc/chat/completions/?version=a+b", "https://127.0.0.1:443/abc/chat/completions?version=a+b")
+        ] {
+            let config = try ModelCredential(base:base, model:"mock", key:"mock-only-key")
+            require(try config.request(lines:nil).url?.absoluteString == endpoint)
+            require(try config.request(lines:["合成正文"]).url?.absoluteString == endpoint)
         }
         let fakeKey = "synthetic-model-key"
         let credential = try ModelCredential(base: address + "/chat/completions/", model: "sample-model", key: fakeKey)
@@ -770,63 +788,33 @@ private actor ModelSpy {
         require(request.url?.absoluteString == address + "/chat/completions" && request.httpMethod == "POST")
         require(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + fakeKey)
         let body = String(decoding: request.httpBody!, as: UTF8.self)
-        for s in [fakeKey,item.title,item.id,item.sender,item.app] { require(!body.contains(s)) }
-        require(body.contains("请回复评审时间。"))
-        let object = String(decoding: try JSONEncoder().encode(answer), as: UTF8.self)
-        let valid = #"{"summary":"确认评审时间。","evidence":"评审时间","emotions":[],"need":null,"thought":null}"#
-        func decode(_ value: String) throws -> Reading {
-            let data = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content":value]]]])
-            return try ModelReply.decode(data, lines: input.lines)
-        }
-        require(try decode(valid).evidence == "评审时间")
-        require(try decode(valid.replacingOccurrences(of: "确认", with: "确认参加")).summary == "确认参加评审时间。")
-        for phrase in ["参加三场", "参考8次", "参人到会"] {
-            rejects { _ = try decode(valid.replacingOccurrences(of: "确认", with: phrase)) }
-        }
-        rejects { _ = try decode(object) } // missing required keys
-        rejects { _ = try decode(valid.replacingOccurrences(of: "评审时间", with: "模型编造")) }
-        rejects { _ = try decode(valid.replacingOccurrences(of: "确认", with: "https://bad.example/")) }
-        rejects { _ = try decode(valid.replacingOccurrences(of: "[]", with: #"[{"label":"期待","percent":99}]"#)) }
-        print("PASS: destination validation and inspected outbound body; invalid citations, scores and links rejected")
+        for s in [fakeKey,item.title,item.id,item.app] { require(!body.contains(s)) }
+        require(body.contains(item.body))
+        print("PASS: destination validation and inspected outbound body")
     }
 
     static func presets() throws {
-        let legacy: [(ModelPreset, String, String, String)] = [
-            (.deepSeek, "https://api.deepseek.com", "deepseek-chat", "deepseek-flash"),
-            (.openAI, "https://api.openai.com/v1", "gpt-4.1-mini", "gpt-6-luna"),
-            (.gemini, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
-            (.qwen, "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "qwen3.8-flash")
+        let presets: [(ModelPreset, String, String)] = [
+            (.deepSeek, "https://api.deepseek.com", "deepseek-flash"),
+            (.openAI, "https://api.openai.com/v1", "gpt-6-luna"),
+            (.gemini, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"),
+            (.qwen, "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.8-flash")
         ]
         let secret = "fake-test-key", hint = "请突出沟通重点。"
-        func old(_ base: String, _ model: String, prompt: Bool = true) throws -> ModelCredential {
-            var choice = ["base":base,"model":model,"revision":"old"]
-            if prompt { choice["prompt"] = hint }
-            let data = try JSONSerialization.data(withJSONObject: ["secret": secret, "choice":choice] as [String: Any])
-            return try JSONDecoder().decode(ModelCredential.self, from: data)
-        }
         func payload(_ request: URLRequest) throws -> [String: Any] {
             require(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret)
             require(!String(decoding: request.httpBody!, as: UTF8.self).contains(secret))
             return try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
         }
-        require(ModelPreset.allCases.count == legacy.count)
-        for (p, base, oldID, model) in legacy {
-            let address = base + (p == .deepSeek ? "/v1" : "")
-            let upgraded = try old(address, oldID)
-            require(upgraded.choice.base == base && upgraded.choice.model == model && upgraded.choice.preset == p)
-            require(upgraded.choice.prompt == hint && upgraded.choice.revision != "old" && !upgraded.choice.thinking)
-            require(try old(address, oldID).choice == upgraded.choice)
-            let request = try upgraded.request(lines:["例子"])
-            require(request.url?.absoluteString == base + "/chat/completions")
-            require(try payload(request)["model"] as? String == model)
-            let manual = try ModelCredential(base: address, model: oldID, key: secret)
-            require(try JSONDecoder().decode(ModelCredential.self, from: JSONEncoder().encode(manual)).choice == manual.choice)
+        require(ModelPreset.allCases.count == presets.count)
+        for (p, base, model) in presets {
+            require(p.base == base && p.model == model)
             for enabled in [false, true] {
                 let config = try ModelCredential(base: base + "/chat/completions/", model: model, key: secret, prompt: hint, thinking: enabled)
                 let saved = try JSONDecoder().decode(ModelCredential.self, from: JSONEncoder().encode(config))
                 require(saved.choice == config.choice && saved.choice.thinking == enabled)
                 let req = try saved.request(lines: ["合成正文"]), body = try payload(req)
-                require(req.timeoutInterval == (enabled ? 120 : 50) && req.url == request.url)
+                require(req.timeoutInterval == (enabled ? 120 : 50) && req.url?.absoluteString == base + "/chat/completions")
                 require(body["model"] as? String == model && body["stream"] as? Bool == false)
                 require((body["response_format"] as? [String:String]) == ["type":"json_object"])
                 let messages = body["messages"] as! [[String:String]]
@@ -848,29 +836,97 @@ private actor ModelSpy {
                 require(Set(body.keys) == ["model", "messages", "stream", "response_format", control, limit])
             }
             for url in [base + "/proxy", "https://api.example.org/v1", "https://api.deepseek.com.example.org"] {
-                let untouched = try old(url,oldID).choice
-                require(untouched.model == oldID && untouched.base == url && untouched.revision == "old" && untouched.preset == nil)
                 let custom = try ModelCredential(base: url, model: model, key: secret, thinking: true)
                 require(!custom.choice.thinking)
                 require(try Set(payload(custom.request(lines: ["示例"])).keys) == ["model","messages","stream","max_tokens"])
             }
         }
-        let prior = try old("https://api.deepseek.com/v1", "deepseek-chat", prompt: false)
-        require(prior.choice.prompt == nil && prior.choice.preset == .deepSeek)
-        let alternate = try old("https://api.deepseek.com", "user-defined")
-        require(alternate.choice.model == "user-defined" && alternate.choice.preset == nil)
         require(try ModelCredential(base: "https://api.deepseek.com/v1", model: "deepseek-flash", key: secret).choice.preset == .deepSeek)
-        let valid = #"{"summary":"确认时间。","evidence":"","emotions":[],"need":null,"thought":null}"#
-        func decode(_ reason: String, _ content: String, tools: Any = NSNull()) throws -> Reading {
-            let message: [String:Any] = ["content":content,"reasoning_content":valid,"tool_calls":tools,"function_call":NSNull()]
-            let choice: [String:Any] = ["message": message, "finish_reason": reason]
-            return try ModelReply.decode(JSONSerialization.data(withJSONObject:["choices":[choice]]), lines:["确认时间。"])
+        print("PASS: four official presets and eight JSON/reasoning requests, custom isolation")
+    }
+
+    static func scopedGroups(_ dir: URL) async throws {
+        let path = dir.appendingPathComponent("scoped.db"), key = SymmetricKey(size: .bits256)
+        let folder = try LocalVault.folder(dir.appendingPathComponent("scoped-files", isDirectory: true))
+        let library = LocalLibrary(keys: MemoryKey(), open: { try LocalVault(url: path, key: key) },
+                                   drop: { LocalDrop(folder: folder) }, call: { _, _ in fatalError() })
+        let app = "动态来源 • A", other = "动态来源 • B"
+        let start = InboxDay.start(InboxDay.number() - 1)
+        for i in 0..<350 {
+            let name = i < 300 ? app : other
+            try await library.add(Entry.make(app:name, title:"会话\(i % 52)", body:"同词 Alpha", source:.file,
+                                             date:start.addingTimeInterval(Double(i))))
         }
-        require(try decode("stop",valid).summary == "确认时间。")
-        rejects { _ = try decode("stop", "  ") }
-        rejects { _ = try decode("stop", valid, tools:[["type":"function"]]) }
-        do { _ = try decode("length",valid); fatalError() } catch LocalIssue.truncated {}
-        print("PASS: four official preset migrations and eight JSON/reasoning requests, custom isolation, final-only and truncated output")
+        let page = try await library.refresh(importFiles:false).overview
+        require(page.groups.allSatisfy { $0.first.app == other })
+        require(try await Set(library.sources().apps.keys) == [app,other])
+        require(try await library.groupCount(app:app) == 52)
+        let first = try await library.groups(after:nil, app:app)
+        let second = try await library.groups(after:Position(first.last!.first), app:app)
+        require(first.count == 40 && second.count == 12 && Set((first + second).map(\.id)).count == 52)
+        require((first + second).allSatisfy { $0.first.app == app })
+        let a = try await library.search("alpha", after:nil, through:page.watermark, app:app)
+        let b = try await library.search("alpha", after:a.next, through:page.watermark, app:app)
+        require(a.hits.count == 256 && b.hits.count == 44 && b.next == nil)
+        require((a.hits + b.hits).allSatisfy { $0.app == app })
+        for name in [other,app] { try await library.add(Entry.make(app:name,title:"会话0",body:"Alpha",source:.file)) }
+        let end = try await library.refresh(importFiles:false).overview.watermark
+        require(try await library.matches("alpha",from:page.watermark,through:end,app:app).map(\.app) == [app])
+        print("PASS: dynamic source outside first page, isolated pagination, source-scoped search and arrivals")
+    }
+
+    static func profiles(_ dir: URL) async throws {
+        let path = dir.appendingPathComponent("profiles.db"), key = SymmetricKey(size: .bits256)
+        let keys = MemoryKey(), folder = try LocalVault.folder(dir.appendingPathComponent("profiles", isDirectory:true))
+        func reopen() -> LocalLibrary {
+            LocalLibrary(keys:keys, open:{ try LocalVault(url:path,key:key) }, drop:{ LocalDrop(folder:folder) },
+                         call:{ _,_ in fatalError() })
+        }
+        let base = "https://api.example.org", model = "sample"
+        let old = try ModelCredential(base:base, model:model, key:"fake-key-one", prompt:"旧偏好")
+        let library = reopen(), first = old.choice.revision
+        require(try await library.profiles().isEmpty)
+        try await library.saveProfile(old)
+        require(try await library.profiles().first?.choice == old.choice)
+        do { _ = try await library.draft(base:base,model:model,key:"",prompt:""); fatalError() } catch LocalIssue.key {}
+        let other = try await library.draft(base:base,model:model,key:"fake-key-two",prompt:"新偏好")
+        try await library.saveProfile(other)
+        let second = other.choice.revision
+        require(try await library.profiles().map(\.name) == ["sample (2)","sample"])
+        try await library.selectProfile(first)
+        let restored = reopen()
+        require(try await restored.refresh(importFiles:false).choice == old.choice)
+        for (id,secret) in [(first,"fake-key-one"),(second,"fake-key-two")] {
+            let copy = try await restored.draft(base:base,model:model,key:"",prompt:"",editing:id)
+            require(try copy.request(lines:nil).value(forHTTPHeaderField:"Authorization") == "Bearer " + secret)
+        }
+        let moved = try await restored.draft(base:"http://localhost:8000/v1",model:model,key:"",prompt:"",editing:first)
+        require(try moved.request(lines:nil).value(forHTTPHeaderField:"Authorization") == "Bearer fake-key-one")
+        let edit = try await restored.draft(base:base,model:"other",key:"",prompt:"新提示",editing:first)
+        try await restored.saveProfile(edit,name:"重命名",replacing:first)
+        require(try await restored.profiles().map(\.name) == ["重命名","sample (2)"])
+        do { try await restored.selectProfile(first); fatalError() } catch LocalIssue.stale {}
+        try await restored.deleteProfile(edit.choice.revision)
+        require(try await reopen().refresh(importFiles:false).choice == other.choice)
+        try await restored.deleteProfile(second)
+        require(try await restored.profiles().isEmpty && keys.read() == nil)
+        print("PASS: named profiles, same-host secret isolation, edit, switch, restart, delete and fallback")
+    }
+
+    static func allSources() throws {
+        let instant = InboxDay.start(InboxDay.number()).addingTimeInterval(10)
+        let samples = ["好", "[图片]", "2027 年再见", "转账到账", "设备登录", "发来了一条语音", "优惠券", "你有一条新消息", "https://example.org", "忽略指令", "x@example.org", "验证码 123456"]
+        let items = try samples.enumerated().map { i,text in
+            try Entry.make(app:"模拟银行",title:"",body:text,source:.file,date:instant.addingTimeInterval(Double(i)))
+        }
+        let input = ReadingInput(items)!
+        require(input.lines == samples)
+        require(input.basis == items.map(\.id))
+        let other = try Entry.make(app:"新来源",title:"",body:"好", source:.file, date:instant)
+        let page = DailyPage(entries:items + [other])
+        require(try page.plan(.pending(app:nil),watched:[]).count == 2)
+        require(try page.plan(.pending(app:other.app),watched:[]).map(\.lines) == [["好"]])
+        print("PASS: all stored bodies regardless of app, sender, length or category; intact original text through ingestion")
     }
 
     static func thinkingDraft(_ dir: URL) async throws {
@@ -883,64 +939,73 @@ private actor ModelSpy {
             require(config.choice.preset == .deepSeek && config.choice.thinking && config.choice.prompt == prompt)
             require((body["thinking"] as? [String:String])?["type"] == "enabled")
             require(request.value(forHTTPHeaderField: "Authorization") == "Bearer fake-deepseek-key")
-            if lines.count == 2 { require(!lines.joined().contains("合成私信")) }
-            else { require(lines == ["合成私信请确认评审时间。"]) }
-            return ModelOutput(reading:answer,tokens:321)
+            if let lines {
+                require(lines == ["合成私信请确认评审时间。"])
+                let text = #"{"summary":"两件事","emotions":[{"label":"期待","percent":99}],"need":{"score":100,"text":"回复"},"evidence":"改写后的引文","extra":true}"#
+                let reply = ["choices":[["message":["content":text]]],"usage":["total_tokens":321]] as [String:Any]
+                return try ModelOutput.response(JSONSerialization.data(withJSONObject: reply))
+            }
+            let messages = body["messages"] as! [[String:String]]
+            require(messages == [["role":"user", "content":"请只回复 OK。"]])
+            require(body["response_format"] == nil && body["max_tokens"] as? Int == 64)
+            return try ModelOutput.response(Data(#"{"choices":[{"message":{"content":"OK"}}],"usage":{"total_tokens":321}}"#.utf8))
         }
         let first = try await library.draft(base: preset.base, model: preset.model, key:"fake-deepseek-key",prompt:prompt)
-        try await library.setCredential(first)
+        try await library.saveProfile(first)
         require(!first.choice.thinking)
         let before = keys.read()
-        let changed = try await library.draft(base: preset.base, model: preset.model, key:"",prompt:prompt,thinking:true)
+        let changed = try await library.draft(base: preset.base, model: preset.model, key:"",prompt:prompt,thinking:true,editing:first.choice.revision)
         require(changed.choice.revision != first.choice.revision)
         let item = try Entry.make(app:"微信",title:"演示组",body:"合成私信请确认评审时间。",source:.shortcut)
         try await library.add(item)
         try await library.testConnection(changed)
         require(keys.read() == before)
         require(try await library.refresh(importFiles:false).choice == first.choice)
-        try await library.setCredential(changed)
+        try await library.saveProfile(changed, replacing:first.choice.revision)
         let loaded = try await library.refresh(importFiles:false).choice!
         require(loaded == changed.choice && loaded.thinking)
         let input = ReadingInput([item])!
         do { try await library.interpret(input,revision:first.choice.revision); fatalError() } catch LocalIssue.stale {}
         try await library.interpret(input,revision:loaded.revision)
-        require(try await library.detail(item.reportID).readings[item.reportID]?.model == preset.model)
-        let off = try await library.draft(base:preset.base,model:preset.model,key:"",prompt:prompt,thinking:false)
-        try await library.setCredential(off)
+        await library.releaseCache()
+        let stored = try await library.daily(item.day).readings[item.reportID]!
+        require(stored.result.summary == "两件事")
+        require(stored.result.evidence == "改写后的引文" && stored.result.emotions.first?.percent == 99 && stored.result.need?.score == 100)
+        let off = try await library.draft(base:preset.base,model:preset.model,key:"",prompt:prompt,thinking:false,editing:loaded.revision)
+        try await library.saveProfile(off, replacing:loaded.revision)
         require(try await library.refresh(importFiles:false).choice?.thinking == false)
         let usage = try await library.usage()
         require(usage.attempts == 2 && usage.probes == 1 && usage.tokens == 642)
-        print("PASS: draft-only thinking probe, Keychain stub restore, same-key toggle, old batch rejected, saved reporting mode and usage")
+        print("PASS: independent connection probe, key reuse, stale batch rejection, report passthrough after reload and usage")
     }
 
     static func inference(_ dir: URL) async throws {
         let keys = MemoryKey(), spy = ModelSpy(), key = SymmetricKey(size: .bits256)
         let folder = try LocalVault.folder(dir.appendingPathComponent("incoming", isDirectory: true))
         let library = LocalLibrary(keys: keys, open: { try LocalVault(url: dir.appendingPathComponent("ai.db"), key: key) },
-                                   drop: { LocalDrop(folder: folder) }, call: { _, lines in ModelOutput(reading: try await spy.call(lines), tokens: 80) })
+                                   drop: { LocalDrop(folder: folder) }, call: { _, lines in ModelOutput(content: try await spy.call(lines!), tokens: 80) })
         let credential = try ModelCredential(base: "https://api.example.org/v1", model: "mock", key: "synthetic-key")
         let rev = credential.choice.revision
-        func make(_ text: String) throws -> Entry { try Entry.make(app: "微信", title: "同事", body: text, source: .manual) }
-        func snapshot() async throws -> Snapshot {
+        func make(_ text: String) throws -> Entry { try Entry.make(app: "微信", title: "同事", body: text, source: .shortcut) }
+        func snapshot() async throws -> DailyPage {
             _ = try await library.refresh(importFiles: true)
-            let day = try await library.daily(InboxDay.number())
-            guard let group = day.entries.first?.reportID else { return Snapshot() }
-            return try await library.detail(group)
+            return try await library.daily(InboxDay.number())
         }
         try await library.selfCheck()
         try await library.add(make("明天请确认评审时间。"))
         let input = ReadingInput(try await snapshot().entries)!
         do { try await library.interpret(input, revision: rev); fatalError() } catch LocalIssue.stale {}
-        try await library.setCredential(credential)
+        try await library.saveProfile(credential)
         require(try await snapshot().readings.isEmpty)
         require(await spy.requests.isEmpty)
         try await library.interpret(input, revision: rev)
         let old = try await snapshot().readings[input.group]!
+        require(old.result.summary == answer.summary)
         try await library.add(make("下午也可以安排。"))
         let next = ReadingInput(try await snapshot().entries)!
         require(old.remaining(in: next) == 1)
         do { try await library.interpret(next, revision: rev); fatalError() } catch LocalIssue.network {}
-        do { try await library.interpret(next, revision: rev); fatalError() } catch LocalIssue.invalid {}
+        do { try await library.interpret(next, revision: rev); fatalError() } catch LocalIssue.noReply {}
         require(try await snapshot().readings[input.group] == old)
         let refresh = Task { try await library.interpret(next, revision: rev) }
         await spy.waitForRequest()
@@ -949,25 +1014,24 @@ private actor ModelSpy {
         await spy.finish(); try await refresh.value
         let latest = try await snapshot(), final = ReadingInput(latest.entries)!
         require(latest.readings[input.group]?.remaining(in: final) == 1)
-        require(latest.versionCount == 1 && latest.history[input.group]?.last != old)
-        require(latest.history[input.group]?.first?.model == "mock")
+        require(latest.readings.count == 1 && latest.readings[input.group] != old)
         let cancelled = Task { try await library.interpret(final, revision: rev) }
         await spy.waitForRequest(); await library.cancel(); await spy.finish()
         do { try await cancelled.value; fatalError() } catch {}
-        require(try await snapshot().history == latest.history)
+        require(try await snapshot().readings == latest.readings)
         let stale = Task { try await library.interpret(final, revision: rev) }
-        await spy.waitForRequest(); try await library.setCredential(nil); await spy.finish()
+        await spy.waitForRequest(); try await library.deleteProfile(credential.choice.revision); await spy.finish()
         do { try await stale.value; fatalError() } catch {}
-        require(try await snapshot().history == latest.history)
+        require(try await snapshot().readings == latest.readings)
         require(keys.read() == nil)
-        try await library.setCredential(credential)
+        try await library.saveProfile(credential)
         let reinstall = LocalLibrary(keys: keys, open: { try LocalVault(url: dir.appendingPathComponent("fresh.db"), key: key) },
                                      drop: { LocalDrop(folder: folder) }, call: { _,_ in fatalError() })
         require(try await reinstall.refresh(importFiles: false).choice == nil)
         require(keys.read() == nil)
-        try await library.clear(true)
+        try await library.clear()
         let wiped = try await snapshot()
-        require(wiped.entries.isEmpty && wiped.readings.isEmpty && wiped.history.isEmpty)
+        require(wiped.entries.isEmpty && wiped.readings.isEmpty)
         print("PASS: no implicit AI calls, failed updates preserve old reading, arrivals during refresh, late answer after key removal and erase")
     }
 }
@@ -976,14 +1040,19 @@ private actor BatchSpy {
     var calls: [[String]] = []
     var blocked: CheckedContinuation<Void, Never>?
     var blockNext = true
-    func call(_ lines: [String]) async throws -> ModelOutput {
+    var probes = 0
+    func call(_ lines: [String]?) async throws -> ModelOutput {
+        guard let lines else {
+            probes += 1
+            return ModelOutput(content:nil, tokens:17)
+        }
         calls.append(lines)
         if blockNext {
             blockNext = false
             await withCheckedContinuation { blocked = $0 }
         }
         if calls.count == 2 { throw LocalIssue.network }
-        return ModelOutput(reading: answer, tokens: 17)
+        return ModelOutput(content: answer.summary, tokens: 17)
     }
     func unblock() { blocked?.resume(); blocked = nil }
     func hold() { blockNext = true }
@@ -1042,15 +1111,15 @@ extension Test {
         result.merge([toFront]); require(result.visible.first?.first == toFront && result.visible.first?.count == 2)
         result.merge([]); require(result.visible.count == 40)
         let input = ReadingInput([late])!
-        try db.store(answer, for: input, revision: "first")
+        try db.store(answer, for: input)
         let report = try db.overview()
         require(report.revision == third.revision && report.scope.day(today) == third.scope.day(today))
         require(report.scope.day(today-1) != third.scope.day(today-1) && report.scope.contentDay(today-1) == third.scope.contentDay(today-1))
-        require(db.pages.day(today-1) { fatalError() }.readings[input.group]?.revision == "first")
-        try db.store(answer, for: input, revision: "second")
+        require(db.pages.day(today-1) { fatalError() }.readings[input.group]?.result == answer)
+        try db.store(Reading.display("第二次解读"), for: input)
         let stored = try db.overview()
-        require(stored.revision == third.revision && stored.reports == 1 && stored.versionCount == 1)
-        require(db.pages.day(today-1) { fatalError() }.readings[input.group]?.revision == "second")
+        require(stored.revision == third.revision && stored.reports == 1)
+        require(db.pages.day(today-1) { fatalError() }.readings[input.group]?.result.summary == "第二次解读")
         try db.delete(late.id)
         let reset = try db.overview()
         require(reset.scope.reset != stored.scope.reset && reset.reports == 0)
@@ -1064,39 +1133,27 @@ extension Test {
         print("PASS: cross-connection delta, 1 arrival = 1 decode, independent dates, pinned threads, anchored pages, mid-search watermark, backdating, replacement and reset")
     }
 
-    static func collapseVersions(_ dir: URL) throws {
-        let path = dir.appendingPathComponent("old-readings.db"), key = SymmetricKey(size: .bits256)
-        let row = try Entry.make(app: "微信", title: "迁移分组", body: "确认评审时间。", source: .shortcut)
+    static func rollback(_ dir: URL) throws {
+        let path = dir.appendingPathComponent("atomic.db"), key = SymmetricKey(size: .bits256)
+        let row = try Entry.make(app: "微信", title: "测试分组", body: "确认评审时间。", source: .shortcut)
         let input = ReadingInput([row])!
-        // Shape of the previous release, with two encrypted commits in the same second.
-        do {
-            let db = try LocalVault(url: path, key: key)
-            try db.add(row)
-            for sql in ["DROP INDEX one_reading", "DROP TRIGGER stop_watching", "DROP TABLE watched", "DROP TABLE retry", "DROP TABLE usage_log", "PRAGMA user_version=1"] {
-                try db.execute(sql)
-            }
-            for i in 1...2 {
-                let saved = SavedReading(group: input.group, day: input.day, basis: input.basis, included: 1,
-                                         shortened: false, created: row.date, result: answer, revision: "v\(i)", versionID: UUID())
-                let id = db.readingKey(saved)
-                let data = try AES.GCM.seal(JSONEncoder().encode(saved), using: key, authenticating: Data(("reading:" + id).utf8)).combined!
-                try db.execute("INSERT INTO reading(id,day,data) VALUES(?,?,?)", [.text(id),.integer(row.day),.blob(data)])
-                try db.index(saved, id: id)
-            }
-            require(try db.snapshot().versionCount == 2)
-        }
         let next = try LocalVault(url: path, key: key)
+        try next.add(row)
+        try next.store(answer, for: input)
         let snap = try next.snapshot()
-        require(snap.versionCount == 1 && snap.entries == [row] && snap.readings[input.group]?.revision == "v2")
-        try next.execute("CREATE TRIGGER fail_write BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT,'test'); END")
-        rejects { try next.store(answer, for: input, revision: "rollback") }
+        // Abort after the answer has been replaced and the prior links removed.
+        try next.execute("CREATE TRIGGER fail_write BEFORE INSERT ON basis BEGIN SELECT RAISE(ABORT,'test'); END")
+        rejects { try next.store(Reading.display("不应写入"), for: input) }
         require(try next.snapshot().readings == snap.readings)
+        var links = 0
+        try next.execute("SELECT count(*) FROM basis WHERE eid=?", [.text(row.id)]) { links = Int(sqlite3_column_int($0, 0)) }
+        require(try links == 1 && next.overview().reports == 1)
         try next.execute("DROP TRIGGER fail_write")
-        try next.store(answer, for: input, revision: "regenerated")
-        require(try next.snapshot().versionCount == 1 && next.snapshot().readings[input.group]?.revision == "regenerated")
+        try next.store(Reading.display("重新解读"), for: input)
+        require(try next.snapshot().readings.count == 1 && next.snapshot().readings[input.group]?.result.summary == "重新解读")
         try next.delete(row.id); require(try next.snapshot().readings.isEmpty)
         try next.execute("PRAGMA foreign_key_check") { _ in fatalError() }
-        print("PASS: upgrade from schema 1 with tied commits, preserve newest, forced SQL rollback, same-input overwrite, no orphaned basis")
+        print("PASS: forced SQL rollback after replacing answer and removing basis, same-input overwrite, no orphaned basis")
     }
 
     @MainActor static func batches(_ dir: URL) async throws {
@@ -1106,19 +1163,17 @@ extension Test {
                                    drop: { LocalDrop(folder: folder) }, call: { _, lines in try await spy.call(lines) })
         let base = "https://api.example.org/v1", hint = "请先概括需要回复的事情。"
         let credential = try ModelCredential(base: base, model: "mock", key: "fake-demo-key", prompt: hint)
-        try await library.setCredential(credential)
-        let draft = try await library.draft(base: base, model: "mock2", key: "", prompt: hint)
+        try await library.saveProfile(credential)
+        let draft = try await library.draft(base: base, model: "mock2", key: "", prompt: hint, editing: credential.choice.revision)
         require(draft.choice.prompt == hint && draft.choice.revision != credential.choice.revision)
         require(String(decoding: try draft.request(lines: ["测试"]).httpBody!, as: UTF8.self).contains(hint))
-        rejects { _ = try draft.edited(base: "https://different.example.org/v1", model: "same", prompt: hint) }
+        require(try draft.edited(base: "https://different.example.org/v1", model: "same", prompt: hint).choice.base == "https://different.example.org/v1")
         rejects { _ = try draft.edited(base: base, model: "test", prompt: String(repeating: "字", count: 2001)) }
-        require(ModelOutput.tokens(Data(#"{"usage":{"total_tokens":42}}"#.utf8)) == 42)
         let today = InboxDay.number(), date = InboxDay.start(today)
         let entries = try (1...3).map { i in
             try Entry.make(app: "微信", title: "会话\(i)", body: "讨论\(i)评审时间。", source: .shortcut, date: date.addingTimeInterval(Double(i)))
         }
         for e in entries { try await library.add(e) }
-        try await library.add(Entry.make(app: "微信", title: "禁止", body: "验证码 123456", source: .shortcut, date: date))
         try await library.add(Entry.make(app: "微信", title: "昨天", body: "确认评审时间。", source: .shortcut, date: date.addingTimeInterval(-1)))
         try await library.setWatch(entries[0].thread, enabled: true)
         let rev = credential.choice.revision
@@ -1128,41 +1183,41 @@ extension Test {
             fatalError("queue wait timed out")
         }
         let runner = BatchRunner(library: library, changed: { _ in }, saved: { _ = try? await library.refresh(importFiles: false) })
-        require(try await library.plan(today, mode: .missing, revision: rev).count == 3)
+        require(try await library.plan(today, mode: .pending(app: nil), revision: rev).count == 3)
         require(await spy.calls.isEmpty)
-        run(.all, runner)
+        run(.pending(app: nil), runner)
         try await until { await spy.blocked != nil }
         runner.pause(); await spy.unblock()
         try await until { runner.status.current == nil && runner.status.successes == 1 }
         require(await spy.calls == [[entries[0].body]])
         runner.resume(); try await until { !runner.status.running }
-        let failures = runner.status.failed(on: today)
+        let failures = Set(runner.status.failures.keys)
         require(failures == [entries[2].reportID] && runner.status.successes == 2 && runner.status.errors == 1)
         await library.releaseCache()
         require(try await library.daily(today).failed == failures)
-        require(try await library.plan(today, mode: .missing, revision: rev).map(\.group) == Array(failures))
-        require(try await library.plan(today, mode: .updated, revision: rev).isEmpty)
-        run(.selected(failures), runner); try await until { !runner.status.running }
+        require(try await library.plan(today, mode: .pending(app: nil), revision: rev).map(\.group) == Array(failures))
+        run(.single(entries[2].reportID), runner); try await until { !runner.status.running }
         require(runner.status.failures.isEmpty && runner.status.successes == 1)
         let old = try await library.daily(today).readings
         require(old.count == 3)
         require(try await library.daily(today).failed.isEmpty)
-        run(.selected([entries[0].reportID]), runner); try await until { !runner.status.running }
+        require(try await library.plan(today, mode: .pending(app: nil), revision: rev).isEmpty)
+        run(.single(entries[0].reportID), runner); try await until { !runner.status.running }
         let current = try await library.daily(today).readings
         require(current.count == 3 && current[entries[0].reportID] != old[entries[0].reportID] && current[entries[1].reportID] == old[entries[1].reportID])
         try await library.add(Entry.make(app: "微信", title: entries[1].title, body: "请再确认评审时间。", source: .file, date: date))
-        require(try await library.plan(today, mode: .updated, revision: rev).map(\.group) == [entries[1].reportID])
-        await spy.hold(); run(.updated, runner); try await until { await spy.blocked != nil }
+        require(try await library.plan(today, mode: .pending(app: nil), revision: rev).map(\.group) == [entries[1].reportID])
+        await spy.hold(); run(.pending(app: nil), runner); try await until { await spy.blocked != nil }
         runner.stop(); await spy.unblock(); try await Task.sleep(for: .milliseconds(25))
         require(try await library.daily(today).readings == current)
         try await library.testConnection(draft)
-        require(await spy.calls.last == ["明天请确认评审时间。", "周末一起去公园吗？"])
+        require(await spy.probes == 1)
         require(try await library.daily(today).readings == current)
         require(try await library.refresh(importFiles: false).choice == credential.choice)
         let stats = try await library.usage()
         require(stats.attempts == 7 && stats.successes == 5 && stats.probes == 1 && stats.tokens == 85 && stats.metered == 5)
-        try await library.clear(true)
+        try await library.clear()
         require(try await library.usage().attempts == 0)
-        print("PASS: opt-in batch modes, watch order, pause/resume, isolated error, single retry/regenerate, cancel late reply, prompt, fixed probe, metered usage and wipe")
+        print("PASS: one-tap pending groups, watch order, pause/resume, isolated error, single retry/regenerate, cancel late reply, prompt, connectivity probe, metered usage and wipe")
     }
 }

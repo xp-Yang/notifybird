@@ -34,7 +34,6 @@ struct LocalBrief: View {
         nonmutating set { selectedDate = newValue <= 0 ? nil : store.today - newValue }
     }
     @State private var filter: String?
-    @State private var showingControls = false
     @State private var pickingDate = false
     @State private var loaded: PageRequest?
     @State private var snapshot = DailyPage()
@@ -68,13 +67,10 @@ struct LocalBrief: View {
             List {
                 Section { calendar }
                     .listRowBackground(Color.clear).listRowInsets(EdgeInsets(top:0,leading:0,bottom:0,trailing:0))
-                if store.model != nil && (store.batch.running || !items.isEmpty) {
-                    BatchControls(day: date, available: !items.isEmpty && ticket == loaded, retry: current ? snapshot.failed : [])
-                }
+                if store.batch.running && items.isEmpty { BatchProgress() }
                 if !current { ProgressView() }
                 else if items.isEmpty {
-                    ContentUnavailableView("这天没有通知",systemImage:"bubble.left.and.text.bubble.right",
-                        description:Text("可切换日期，或到设置查看通知来源。"))
+                    ContentUnavailableView("这天没有通知",systemImage:"bubble.left.and.text.bubble.right")
                         .listRowBackground(Color.clear)
                 } else {
                     overview(apps, items)
@@ -86,25 +82,17 @@ struct LocalBrief: View {
                             }
                         }
                     }
-                    Section {
-                        Text("按通知中显示的名称分组，同名或群聊可能合并。只统计本机收到的通知，不代表完整聊天记录。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }.listRowBackground(Color.clear)
                 }
             }
             .listSectionSpacing(14)
             .contentMargins(.top,5,for:.scrollContent)
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("iPhone 通知日报")
+            .navigationTitle("简报")
+            .navigationDestination(isPresented: $configure) { ModelEditor() }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if day != 0 { ToolbarItem(placement:.topBarLeading) { Button("今天") {day=0} } }
-                ToolbarItem(placement:.topBarTrailing) {
-                    Button { showingControls = true } label: { Image(systemName:"slider.horizontal.3") }
-                        .accessibilityLabel("日报设置")
-                }
             }
-            .sheet(isPresented:$showingControls) { ReportControls().privateWhenInactive() }
             .sheet(isPresented: $pickingDate) {
                 NavigationStack {
                     DatePicker("消息日期", selection: Binding(
@@ -148,7 +136,6 @@ struct LocalBrief: View {
                 VStack(spacing:2) {
                     Text(InboxDay.format(InboxDay.start(date), day > 180 ? "yyyy年M月d日" : "M月d日") + " · " + dayName)
                         .font(.headline).foregroundStyle(.primary)
-                    Text("北京时间").font(.caption2).foregroundStyle(.secondary)
                 }
             }.buttonStyle(.plain).accessibilityHint("选择消息日期")
             Spacer()
@@ -158,7 +145,6 @@ struct LocalBrief: View {
     }
     private func overview(_ apps: [Channel], _ items: [Entry]) -> some View {
         let people = apps.flatMap(\.people)
-        let complete = people.filter { snapshot.readings[$0.first.reportID] != nil }.count
         return Section {
             HStack {
                 Label("消息总览",systemImage:"chart.bar.fill").font(.headline)
@@ -181,58 +167,31 @@ struct LocalBrief: View {
                     }.buttonStyle(.plain).accessibilityHint("点按筛选该应用，再次点按显示全部")
                 }
             }
-            if let filter { Button("已筛选\(filter) · 显示全部应用") { self.filter = nil }.font(.footnote) }
-            if store.model == nil {
-                Button { showingControls = true } label: {
-                    Label("配置 AI 解读",systemImage:"sparkles").font(.subheadline.weight(.medium))
-                }
+            if store.batch.running {
+                BatchProgress()
             } else {
-                HStack(spacing:8) {
-                    Image(systemName:"sparkles").foregroundStyle(.tint)
-                    Text(complete > 0 ? "已解读 \(complete) 组" : "仅显示消息原文").foregroundStyle(.secondary)
-                }.font(.subheadline)
-            }
-        } footer: {
-            if complete > 0 {
-                Text("情绪占比只描述语气。需求和想法是 AI 推测，百分比表示模型的把握程度，并非心理测量。")
-                    .font(.caption)
+                HStack(spacing: 12) {
+                    if filter != nil {
+                        Button("全部应用") { filter = nil }.buttonStyle(.borderless)
+                    }
+                    if store.batch.day == date, let note = store.batch.note {
+                        Text(note).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
+                    if store.model == nil {
+                        Button { configure = true } label: { interpretLabel }
+                    } else {
+                        Button { store.start(.pending(app: filter), day: date) } label: { interpretLabel }
+                            .disabled(store.testing || request != loaded)
+                    }
+                }.font(.subheadline).buttonStyle(.borderless)
             }
         }
     }
-}
-
-private struct ReportControls: View {
-    @EnvironmentObject private var store: LocalStore
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    LabeledContent("模型", value: store.model?.model ?? "未配置")
-                    if let model = store.model {
-                        if let preset = model.preset {
-                            LabeledContent(preset == .gemini ? "思考强度" : "深度思考", value: preset.modeLabel(thinking: model.thinking))
-                        }
-                        LabeledContent("发送至", value: model.endpoint)
-                    }
-                    NavigationLink { ModelEditor() } label: { Label("AI 模型配置",systemImage:"sparkles") }
-                } footer: {
-                    Text("仅主动选择批量解读、重新生成或重试时才会发送。不会因新消息自动调用模型。")
-                }
-                Section {
-                    NavigationLink { SourceSettingsView() } label: { Label("通知来源",systemImage:"square.stack.3d.up") }
-                    NavigationLink { UsageView() } label: { Label("AI 调用统计", systemImage:"chart.bar") }
-                } footer: {
-                    Text("支持 QQ、微信和抖音。每人每天最多取 48 条正文片段，超出时按时间均匀抽取。不另附应用名、标题或发送者字段。正文仍可能含私人信息。")
-                }
-                Section {
-                    Text("模型给出的百分比是对措辞和意图的估计，不是心理测量。依据不足时只展示摘要。")
-                    Text("每个会话每天只保留一份解读。成功后覆盖，失败保留原结果；重试可能产生额外费用。")
-                }.font(.footnote).foregroundStyle(.secondary)
-            }
-            .navigationTitle("日报设置").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement:.confirmationAction) { Button("完成") { dismiss() } } }
-        }
+    @State private var configure = false
+    private var interpretLabel: some View {
+        Label("解读", systemImage: "sparkles").font(.subheadline.weight(.semibold))
+            .frame(minHeight: 40).contentShape(Rectangle())
     }
 }
 
@@ -241,7 +200,6 @@ private struct DailyGroup: View {
     let group: Conversation
     let saved: SavedReading?
     let failed: Bool
-    @State private var remaining: Int?
     private var key: String { group.first.reportID }
     private var busy: Bool { store.batch.current == key }
     var body: some View {
@@ -257,21 +215,16 @@ private struct DailyGroup: View {
                     Text("\(group.entries.count) 条").font(.subheadline.weight(.medium)).foregroundStyle(.secondary).fixedSize()
                 }
                 if let saved {
-                    if let count = remaining, count > 0 {
+                    let count = group.entries.count - saved.basis.count
+                    if count > 0 {
                         Label("另有 \(count) 条新消息未纳入本次解读", systemImage: "text.bubble").font(.footnote).foregroundStyle(.secondary)
                     }
                     ReadingBody(saved: saved)
                 } else {
                     let excerpts = LocalDigest.excerpts(group.entries)
-                    if excerpts.isEmpty {
-                        Label("敏感内容已过滤", systemImage: "eye.slash").font(.subheadline).foregroundStyle(.secondary)
-                    }
                     VStack(alignment:.leading,spacing:7) {
                         ForEach(excerpts) { quote in
                             Text(verbatim: quote.text).font(.subheadline).textSelection(.enabled)
-                        }
-                        if store.model == nil && ["QQ", "微信", "抖音"].contains(first.app) {
-                            Text("未开启本应用的日报解读").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -283,17 +236,13 @@ private struct DailyGroup: View {
                     if busy {
                         HStack { ProgressView().controlSize(.small); Text("正在解读…").font(.footnote) }
                     } else if saved != nil || problem != nil {
-                        Button { store.start(.selected([key]), day: first.day) } label: {
-                            Label(problem == nil ? "重新生成解读" : "重试此会话", systemImage: "arrow.clockwise")
+                        Button { store.start(.single(key), day: first.day) } label: {
+                            Label(saved == nil ? "重试解读" : "重新解读", systemImage: "arrow.clockwise")
                         }.buttonStyle(.borderless).font(.subheadline.weight(.medium))
                             .disabled(store.batch.running || store.testing)
                     }
                 }
             }.padding(.vertical,7).listRowSeparator(.hidden,edges:.top)
-            .task(id: PageRequest(revision: store.data.scope.group(key), key: (saved?.id ?? "") + "-\(group.entries.count)")) {
-                guard let saved else { remaining = nil; return }
-                remaining = ReadingInput(group.entries).flatMap { saved.remaining(in: $0) }
-            }
             NavigationLink {
                 DayMessages(key: key)
             } label: {
@@ -319,17 +268,14 @@ private struct ReadingBody: View {
                 GeometryReader { proxy in
                     HStack(spacing:0) {
                         ForEach(Array(a.emotions.enumerated()),id:\.offset) { i, e in
-                            tints[i % tints.count].frame(width:proxy.size.width * CGFloat(e.percent) / 100)
+                            tints[i % tints.count].frame(width: proxy.size.width * min(1, max(0, CGFloat(e.percent) / 100)))
                         }
-                    }.clipShape(Capsule())
+                    }.frame(width: proxy.size.width, alignment: .leading).clipShape(Capsule())
                 }.frame(height:6).accessibilityHidden(true)
             }.font(.subheadline)
-        } else { Text("情绪线索不足").font(.footnote).foregroundStyle(.secondary) }
+        }
         if let need = a.need { inference("可能的需求",need) }
         if let thought = a.thought { inference("可能的想法",thought) }
-        if a.need == nil && a.thought == nil {
-            Text("没有足够依据判断意图").font(.footnote).foregroundStyle(.secondary)
-        }
         if !a.evidence.isEmpty {
             HStack(spacing:9) {
                 RoundedRectangle(cornerRadius:2).fill(.tertiary).frame(width:3)
@@ -356,8 +302,8 @@ private struct DayMessages: View {
     let key: String
     @State private var offset = 0
     var body: some View {
-        OnDemand(key, revision: store.data.scope.group(key), read: { try await $0.detail(key, includeVersions: false) }) { snapshot in
-            let items = snapshot.entries.reversed()
+        OnDemand(key, revision: store.data.scope.group(key), read: { try await $0.detail(key) }) { entries in
+            let items = entries.reversed()
             let start = min(offset, max(0, (items.count - 1) / 40 * 40))
             List {
                 if let first = items.first {
@@ -378,7 +324,6 @@ private struct DayMessages: View {
                             }.buttonStyle(.borderless)
                         }
                     } header: { Text("\(first.app) · " + InboxDay.format(first.date, "yyyy-MM-dd") + " · 北京时间") }
-                      footer: { Text("按时间排列，点开可查看原文。这里也包含未参与 AI 解读的通知。") }
                 } else { Text("这一天没有通知。").foregroundStyle(.secondary) }
             }
             .navigationTitle(items.first?.sender ?? "当天消息").navigationBarTitleDisplayMode(.inline)

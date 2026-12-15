@@ -43,8 +43,7 @@ struct IntakeDiagnostics: View {
                 Section("最近一次收集") {
                     LabeledContent("来源", value: e.app + " · " + e.source.rawValue)
                     LabeledContent("消息时间", value: stamp(e.date))
-                    if e.hidden { Text("这条消息已被本机敏感信息规则过滤。") }
-                    else if e.genericPreview { Text("只收到新消息提示，未见具体正文。请检查来源应用的通知预览设置。") }
+                    if e.genericPreview { Text("只收到新消息提示，未见具体正文。请检查来源应用的通知预览设置。") }
                     else { LabeledContent("解析结果", value: e.title.isEmpty ? "仅正文" : "标题和正文") }
                 }
             }

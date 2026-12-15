@@ -23,7 +23,7 @@ enum DeviceKeychain {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw LocalIssue.locked }
     }
     static func saveModel(_ bytes: Data) throws {
-        let q = query("provider")
+        let q = query("model.profiles")
         let fields: [String: Any] = [kSecValueData as String: bytes,
                                     kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
         var status = SecItemUpdate(q as CFDictionary, fields as CFDictionary)
@@ -113,8 +113,8 @@ final class LocalVault {
     static func open() throws -> LocalVault {
         let fm = FileManager.default
         let folder = try folder(URL.applicationSupportDirectory.appendingPathComponent("LocalInbox", isDirectory: true))
-        let url = folder.appendingPathComponent("inbox.sqlite3")
-        let account = "inbox.data"
+        let url = folder.appendingPathComponent("inbox-v3.sqlite3")
+        let account = "inbox.v3.data"
         let key = try DeviceKeychain.diskKey(account, create: !fm.fileExists(atPath: url.path))
         return try LocalVault(url: url, key: key)
     }
@@ -134,14 +134,11 @@ final class LocalVault {
         decoded.countLimit = 384
         decoded.totalCostLimit = 8 * 1024 * 1024
         sqlite3_busy_timeout(db, 4000)
-        try execute("PRAGMA user_version") { row in
-            guard (0...2).contains(sqlite3_column_int(row, 0)) else { throw LocalIssue.storage }
-        }
         try execute("PRAGMA foreign_keys=ON")
         try execute("PRAGMA secure_delete=ON")
         try execute("PRAGMA synchronous=FULL")
-        try execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
         try transaction {
+            try createSchemaIfNeeded()
             let ids: [String] = try rows("SELECT id,data FROM identity WHERE id=1", [], "identity")
             if let existing = ids.first { installation = existing }
             else {
@@ -149,20 +146,12 @@ final class LocalVault {
                 try execute("INSERT INTO identity(id,data) VALUES(1,?)", [.blob(try seal(installation, "identity:1"))])
             }
         }
-        try execute("CREATE TABLE IF NOT EXISTS preference (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-        // A deleted message must not come back if a producer retries its file.
-        try execute("CREATE TABLE IF NOT EXISTS intake (id INTEGER PRIMARY KEY, data BLOB NOT NULL)")
-        try execute("CREATE TABLE IF NOT EXISTS retired (id TEXT PRIMARY KEY, day INTEGER NOT NULL)")
-        try execute("CREATE TABLE IF NOT EXISTS entry (id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL)")
-        try execute("CREATE INDEX IF NOT EXISTS by_day ON entry(day)")
-        try execute("CREATE TABLE IF NOT EXISTS reading (id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL)")
-        try installIndexes()
     }
     deinit {
         for statement in statements.values { sqlite3_finalize(statement) }
         sqlite3_close_v2(db)
     }
-    // Statement reuse matters on backfill and bulk import. A checked-out
+    // Statement reuse matters on bulk import. A checked-out
     // statement cannot be reused by a nested query. Never cache bound values.
     func execute(_ sql: String, _ params: [SQLValue] = [], row: ((OpaquePointer) throws -> Void)? = nil) throws {
         let p: OpaquePointer
@@ -202,12 +191,8 @@ final class LocalVault {
         do { let result = try operation(); try execute("COMMIT"); return result }
         catch { try? execute("ROLLBACK"); releaseCache(); throw error }
     }
-    // The report ID includes a sender's display name. Do not leave even a
-    // guessable unsalted digest of it in SQLite. Separate the index and AEAD keys.
     private func reportKey(_ group: String) -> String {
-        let derived = HKDF<SHA256>.deriveKey(inputKeyMaterial: key,
-            info: Data("\(Self.namespace).report-index.v1".utf8), outputByteCount: 32)
-        return Data(HMAC<SHA256>.authenticationCode(for: Data(group.utf8), using: derived)).base64EncodedString()
+        token("report", group).base64EncodedString()
     }
     private func seal<T: Encodable>(_ value: T, _ identity: String) throws -> Data {
         let box = try AES.GCM.seal(encoder.encode(value), using: key, authenticating: Data(identity.utf8))
@@ -276,34 +261,22 @@ final class LocalVault {
     }
     // Shortcuts can reuse the same path as soon as we remove a file. Identify a
     // TXT *revision*, not a slot in the folder. The tag commits to the original
-    // bytes (before filtering) but isn't a guessable plaintext digest in SQLite.
-    private static func micros(_ date: Date) -> Int64 {
-        Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
-    }
-    private func fileTag(_ nameID: String, date: Date, payload: Data) -> String {
+    // bytes but isn't a guessable plaintext digest in SQLite.
+    func textID(nameID: String, date: Date, bytes: Data) -> String {
+        let micros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
         let subkey = HKDF<SHA256>.deriveKey(inputKeyMaterial: key,
             info: Data("\(Self.namespace).txt-revision.v2".utf8), outputByteCount: 32)
         var mac = HMAC<SHA256>(key: subkey)
-        mac.update(data: Data("\(nameID):\(Self.micros(date)):".utf8))
-        mac.update(data: payload)
-        return Data(mac.finalize()).base64EncodedString()
+        mac.update(data: Data("\(nameID):\(micros):".utf8))
+        mac.update(data: bytes)
+        return "txt-" + Data(mac.finalize()).base64EncodedString()
     }
-    func textID(nameID: String, date: Date, bytes: Data) -> String {
-        "txt2-" + fileTag(nameID, date: date, payload: bytes)
+    private func retired(_ id: String) throws -> Bool {
+        var found = false
+        try execute("SELECT 1 FROM retired WHERE id=?", [.text(id)]) { _ in found = true }
+        return found
     }
-    // Filename-keyed rows only have filtered fields. When deleting one now, retire just
-    // that version, never every future notification sent to its file name.
-    private func filteredTag(_ nameID: String, _ item: Entry) throws -> String {
-        let fields = try encoder.encode([item.app, item.title, item.body])
-        return "txt1-" + fileTag(nameID, date: item.date, payload: fields)
-    }
-    private func retiredDay(_ id: String) throws -> Int? {
-        var day: Int?
-        try execute("SELECT day FROM retired WHERE id=?", [.text(id)]) { day = Int(sqlite3_column_int64($0, 0)) }
-        return day
-    }
-    @discardableResult func add(_ e: Entry, at now: Date = .now, probe: DropProbe? = nil,
-                                filenameID: String? = nil) throws -> Bool {
+    @discardableResult func add(_ e: Entry, at now: Date = .now, probe: DropProbe? = nil) throws -> Bool {
         try transaction {
             if let probe {
                 // Reserved synthetic samples are recognized only by exact bytes and
@@ -335,17 +308,7 @@ final class LocalVault {
             // Check in the same transaction as the insert. An expired staged
             // file must not be acknowledged and removed as a successful import.
             guard try retention().includes(e.day, today: InboxDay.number(now)) else { throw DropError.expired }
-            if try retiredDay(e.id) != nil { return false }
-            if let oldID = filenameID {
-                // Row IDs are immutable: saved readings reference them.
-                if let old = try entry(oldID), old.source == .file,
-                   Self.micros(old.date) == Self.micros(e.date), old.app == e.app,
-                   old.title == e.title, old.body == e.body { return false }
-                if try retiredDay(filteredTag(oldID, e)) != nil { return false }
-                // A filename-only tombstone contains only the day, no content or
-                // timestamp. Never silently discard a possible new notification.
-                if let day = try retiredDay(oldID), e.day <= day { throw DropError.ambiguousDeletion }
-            }
+            if try retired(e.id) { return false }
             if let previous = try entry(e.id) {
                 guard previous.app == e.app, previous.title == e.title, previous.body == e.body,
                       previous.source == e.source, (!e.id.hasPrefix("event-") || previous.date == e.date) else { throw LocalIssue.conflict }
@@ -374,13 +337,13 @@ final class LocalVault {
                 return value
             }
             let before = try count("SELECT COUNT(*) FROM entry")
-            let versions = try count("SELECT COUNT(*) FROM reading")
+            let reports = try count("SELECT COUNT(*) FROM reading")
             var inserted = 0, matched = 0, deleted = 0
             for item in items {
                 guard item.source == .archive, item.id.hasPrefix("v1-"), policy.includes(item.day, today: today) else {
                     throw LocalIssue.invalid
                 }
-                if try retiredDay(item.id) != nil { deleted += 1; continue }
+                if try retired(item.id) { deleted += 1; continue }
                 if let existing = try entry(item.id) {
                     guard existing == item else { throw LocalIssue.conflict }
                     matched += 1
@@ -391,11 +354,11 @@ final class LocalVault {
                 }
             }
             let after = try count("SELECT COUNT(*) FROM entry")
-            guard after == before + inserted, try count("SELECT COUNT(*) FROM reading") == versions else {
+            guard after == before + inserted, try count("SELECT COUNT(*) FROM reading") == reports else {
                 throw LocalIssue.storage
             }
             return ArchiveReceipt(digest: digest, before: before, inserted: inserted, matched: matched,
-                                 deleted: deleted, after: after, versions: versions)
+                                 deleted: deleted, after: after, reports: reports)
         }
     }
     private func insert(_ e: Entry) throws {
@@ -409,21 +372,15 @@ final class LocalVault {
             // Revoke the reading only when this message is part of its basis.
             try execute("DELETE FROM reading WHERE id IN (SELECT rid FROM basis WHERE eid=?)", [.text(id)])
             if e.source == .file || e.source == .archive {
-                let retired = id.hasPrefix("file-") ? try filteredTag(id, e) : id
-                try execute("INSERT OR REPLACE INTO retired(id,day) VALUES(?,?)", [.text(retired), .integer(e.day)])
+                try execute("INSERT INTO retired(id) VALUES(?)", [.text(id)])
             }
             try execute("DELETE FROM entry WHERE id=?", [.text(id)])
         }
     }
-    private func removeReports() throws {
-        releaseCache()
-        try execute("DELETE FROM retry")
-        try execute("DELETE FROM reading")
-    }
-    func clearReadings() throws { try transaction { try removeReports() } }
     func clear() throws {
+        defer { releaseCache() }
         try transaction {
-            try removeReports()
+            try execute("DELETE FROM reading")
             try execute("DELETE FROM entry")
             try execute("DELETE FROM retired")
             try execute("DELETE FROM intake")
@@ -456,7 +413,7 @@ final class LocalVault {
                 try execute("SELECT (SELECT COUNT(*) FROM entry WHERE day<?), (SELECT COUNT(*) FROM reading WHERE day<?)",
                             [.integer(first), .integer(first)]) { row in
                     matches = Int(sqlite3_column_int64(row, 0)) == change.entries &&
-                              Int(sqlite3_column_int64(row, 1)) == change.versions
+                              Int(sqlite3_column_int64(row, 1)) == change.reports
                 }
                 guard today == change.today, matches else { throw LocalIssue.staleRetention }
             }
@@ -465,104 +422,38 @@ final class LocalVault {
             try expire(change.policy, today: today)
         }
     }
-    #if !os(iOS)
-    // Exhaustive test oracle only. No iPhone screen requests a global decode.
-    func snapshot(today: Int = InboxDay.number()) throws -> Snapshot {
-        try transaction {
-            let policy = try retention()
-            try expire(policy, today: today)
-            var entries: [Entry] = try rows("SELECT id,data FROM entry", [], "entry")
-            entries.sort { ($0.date, $0.id) > ($1.date, $1.id) }
-            let readings: [SavedReading] = try rows("SELECT id,data FROM reading ORDER BY rowid DESC", [], "reading")
-            let history = Dictionary(grouping: readings, by: \.group)
-            var log = try intake()
-            let before = log
-            log.prune(today == InboxDay.number() ? .now : InboxDay.start(today))
-            if before != log { try save(log) }
-            return Snapshot(entries: entries, history: history, intake: log, retention: policy)
-        }
-    }
-    #endif
-    func readingKey(_ report: SavedReading) -> String {
-        let group = reportKey(report.group)
-        return report.versionID.map { group + ":" + $0.uuidString } ?? group
-    }
-    func versions(_ group: String, latestOnly: Bool = false) throws -> [SavedReading] {
-        let query = "SELECT r.id,r.data FROM version_ix v JOIN reading r ON r.id=v.id WHERE v.grp=? ORDER BY v.seq DESC"
-        return try rows(query + (latestOnly ? " LIMIT 1" : ""), [.blob(token("report", group))], "reading")
-    }
     func check(_ input: ReadingInput, today: Int = InboxDay.number()) throws {
         guard input.day <= today, try retention().includes(input.day, today: today), !input.basis.isEmpty else { throw LocalIssue.stale }
         // Rebuild the submitted group from its immutable IDs, not a newly sampled list.
         let ids = Set(input.basis)
         let entries = try input.basis.compactMap { try entry($0) }
         guard entries.count == ids.count, ReadingInput(entries) == input else { throw LocalIssue.stale }
-        if let last = try versions(input.group, latestOnly: true).first, !Set(last.basis).isSubset(of: ids) { throw LocalIssue.stale }
+        let saved: [SavedReading] = try rows("SELECT id,data FROM reading WHERE id=?", [.text(reportKey(input.group))], "reading")
+        if let last = saved.first, !Set(last.basis).isSubset(of: ids) { throw LocalIssue.stale }
     }
-    func store(_ result: Reading, for input: ReadingInput, revision: String, model: String? = nil, now: Date = .now) throws {
+    func store(_ result: Reading, for input: ReadingInput, now: Date = .now) throws {
+        let id = reportKey(input.group)
+        let record = SavedReading(group: input.group, day: input.day, basis: input.basis, included: input.lines.count,
+                                  shortened: input.shortened, created: now, result: result)
         try transaction {
             try check(input, today: InboxDay.number(now))
-            try ModelReply.validate(result, lines: input.lines)
-            let record = SavedReading(group: input.group, day: input.day, basis: input.basis, included: input.lines.count,
-                                      shortened: input.shortened, created: now, result: result, revision: revision,
-                                      versionID: UUID(), model: model)
-            let id = readingKey(record)
-            // Authentication and source validation above must finish BEFORE the
-            // replacement. Rollback restores both the record and its basis.
-            let prior = try versions(input.group, latestOnly: true).first
-            if let prior {
-                let oldID = readingKey(prior)
-                try execute("DELETE FROM reading WHERE id=?", [.text(oldID)])
-                decoded.removeObject(forKey: ("reading:" + oldID) as NSString)
+            // Keep the previous answer and all its links intact if any write fails.
+            try execute("""
+                INSERT INTO reading(id,day,data) VALUES (?,?,?)
+                ON CONFLICT(id) DO UPDATE SET data=excluded.data
+                """, [.text(id), .integer(input.day), .blob(try seal(record, "reading:" + id))])
+            try execute("DELETE FROM basis WHERE rid=?", [.text(id)])
+            for eid in input.basis {
+                try execute("INSERT INTO basis(rid,eid) VALUES(?,?)", [.text(id), .text(eid)])
             }
-            try execute("INSERT INTO reading(id,day,data) VALUES (?,?,?)", [.text(id), .integer(input.day), .blob(try seal(record, "reading:" + id))])
-            try index(record, id: id)
             try execute("DELETE FROM retry WHERE grp=?", [.blob(token("report",input.group))])
-            if cachedOverview != nil { pages.wrote(record, replacing: prior != nil) }
         }
+        decoded.removeObject(forKey: ("reading:" + id) as NSString)
+        if cachedOverview != nil { pages.wrote(record) }
     }
 }
 
 struct RetentionChange {
     let previous, policy: Retention
-    let today, entries, versions: Int
-
-    init(previous: Retention, policy: Retention, today: Int, entries: Int, versions: Int) {
-        self.previous = previous; self.policy = policy; self.today = today
-        self.entries = entries; self.versions = versions
-    }
-    #if !os(iOS)
-    init(_ policy: Retention, in snapshot: Snapshot, today: Int) {
-        previous = snapshot.retention
-        self.policy = policy
-        self.today = today
-        guard let first = policy.cutoff(today: today) else {
-            entries = 0; versions = 0
-            return
-        }
-        entries = snapshot.entries.lazy.filter { $0.day < first }.count
-        versions = snapshot.history.values.reduce(0) { total, group in
-            total + (group.first.map { $0.day < first } == true ? group.count : 0)
-        }
-    }
-    #endif
-}
-
-struct Snapshot {
-    let retention: Retention
-    var entries: [Entry] = []
-    // Each array is newest first. Never select a historical result from the
-    // provider configuration: all reading and navigation is offline.
-    private(set) var history: [String: [SavedReading]]
-    private(set) var readings: [String: SavedReading]
-    var versionCount: Int { history.values.reduce(0) { $0 + $1.count } }
-    init(entries: [Entry] = [], history: [String: [SavedReading]] = [:], intake: IntakeLog = IntakeLog(),
-         retention: Retention = .forever) {
-        self.retention = retention
-        self.entries = entries
-        self.history = history
-        self.readings = history.compactMapValues { $0.first }
-        self.intake = intake
-    }
-    var intake = IntakeLog()
+    let today, entries, reports: Int
 }

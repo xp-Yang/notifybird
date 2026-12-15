@@ -10,7 +10,7 @@ import CryptoKit
         let dir = URL.temporaryDirectory.appendingPathComponent("notifybird-bench-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("unindexed.db"), key = SymmetricKey(size: .bits256)
+        let url = dir.appendingPathComponent("inbox.db"), key = SymmetricKey(size: .bits256)
         var start = DispatchTime.now().uptimeNanoseconds
         func elapsed() -> Double {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -19,9 +19,7 @@ import CryptoKit
         }
         print("synthetic rows: \(n), 2000/day, 1000 conversations")
         try seed(url, key, n)
-        print("fixture ms", elapsed())
-        try migrate(url, key, n)
-        print("build indexes ms", elapsed())
+        print("encrypted import and index ms", elapsed())
         let db = try LocalVault(url: url, key: key)
         let page = try db.overview()
         let cold = elapsed()
@@ -47,36 +45,15 @@ import CryptoKit
         }
         print("PASS: SQLite quick_check, size MiB", (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) / 1048576)
     }
-    static func migrate(_ url: URL, _ key: SymmetricKey, _ n: Int) throws {
-        let db = try LocalVault(url: url, key: key)
-        precondition(db.contentDecryptions == n)
-    }
-    // Same ciphertext format and row binding as a pre-index installation, but
-    // with no shipping app, device credentials, user input or live database.
     static func seed(_ url: URL, _ key: SymmetricKey, _ n: Int) throws {
-        var ptr: OpaquePointer?
-        guard sqlite3_open(url.path, &ptr) == SQLITE_OK, let db = ptr else { throw LocalIssue.storage }
-        defer { sqlite3_close(db) }
-        let setup = "CREATE TABLE entry(id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL); BEGIN IMMEDIATE;"
-        var stmt: OpaquePointer?
-        guard sqlite3_exec(db, setup, nil, nil, nil) == SQLITE_OK,
-              sqlite3_prepare_v2(db, "INSERT INTO entry VALUES(?,?,?)", -1, &stmt, nil) == SQLITE_OK,
-              let stmt else { throw LocalIssue.storage }
-        defer { sqlite3_finalize(stmt) }
-        let encoder = JSONEncoder(), copy = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let db = try LocalVault(url: url, key: key)
         let today = InboxDay.number() - 1
         for i in 0..<n {
             let day = today - i / 2000
             let e = Entry(id: "bench-\(i)", date: InboxDay.start(day).addingTimeInterval(Double(60000 - i % 2000)),
                           source: .file, app: "样例\(i % 8)", title: "读书会", body: "这是一条生成的本地数据库测试消息，仅用于性能测试。",
-                          sender: "测试分组\(i % 1000)", kind: .social, hidden: false)
-            let box = try AES.GCM.seal(encoder.encode(e), using: key, authenticating: Data(("entry:" + e.id).utf8))
-            guard let data = box.combined, sqlite3_bind_text(stmt, 1, e.id, -1, copy) == SQLITE_OK,
-                  sqlite3_bind_int64(stmt, 2, Int64(day)) == SQLITE_OK,
-                  data.withUnsafeBytes({ sqlite3_bind_blob(stmt, 3, $0.baseAddress, Int32($0.count), copy) }) == SQLITE_OK,
-                  sqlite3_step(stmt) == SQLITE_DONE else { throw LocalIssue.storage }
-            sqlite3_reset(stmt)
+                          sender: "测试分组\(i % 1000)", kind: .social)
+            try db.add(e)
         }
-        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw LocalIssue.storage }
     }
 }

@@ -24,6 +24,13 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>连接你配置在本地网络中的模型服务。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>解锁本机收件箱，避免他人查看你的通知和解读。</string>
 	<key>LSRequiresIPhoneOS</key>

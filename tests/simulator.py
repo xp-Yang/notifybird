@@ -43,7 +43,7 @@ def exercise(device, app):
     sim('install', device, str(app))
     data = Path(sim('get_app_container', device, BUNDLE, 'data'))
     drop = data / 'Documents/待导入'
-    db = data / 'Library/Application Support/LocalInbox/inbox.sqlite3'
+    db = data / 'Library/Application Support/LocalInbox/inbox-v3.sqlite3'
     def count():
         with sqlite3.connect(db.as_uri() + '?mode=ro', uri=True) as conn:
             return conn.execute('SELECT COUNT(*) FROM entry').fetchone()[0]
@@ -98,7 +98,7 @@ def exercise(device, app):
     assert count()==len(events)+26
     print('PASS: 24 equal messages from separate events and completed partial file collected in foreground')
     stop()
-    for candidate in db.parent.glob('inbox.sqlite3*'):
+    for candidate in db.parent.glob('inbox-v3.sqlite3*'):
         raw=candidate.read_bytes()
         assert not any(s.encode() in raw for s in ('温言','评审','192863','图书馆','测试验证码','知澜','这个周末'))
     launch()
@@ -171,7 +171,7 @@ def exercise(device, app):
     wait_for(lambda: not sender_file.exists())
     assert count()==len(events)+136 and waiting.exists()
     stop()
-    for candidate in db.parent.glob('inbox.sqlite3*'):
+    for candidate in db.parent.glob('inbox-v3.sqlite3*'):
         assert all(word.encode() not in candidate.read_bytes() for word in ('合成发件人','临时标题','合成正文乙',sender_file.name))
     print('PASS: notify-bird four-field TXT cold import, incomplete retained, duplicate replay and no sender or filename plaintext in SQLite')
 
@@ -185,12 +185,13 @@ def main():
         app=Path(temp)/'Build/Products/Debug-iphonesimulator'/f'{NAME}.app'
         info=plistlib.loads((app/'Info.plist').read_bytes())
         assert info['CFBundleIdentifier']==BUNDLE and info['UIFileSharingEnabled'] and info['LSSupportsOpeningDocumentsInPlace']
-        assert not any(k in info for k in ['CFBundleURLTypes','UIBackgroundModes','NSAppTransportSecurity'])
+        assert not any(k in info for k in ['CFBundleURLTypes','UIBackgroundModes'])
+        assert info['NSAppTransportSecurity']['NSAllowsArbitraryLoads'] and info['NSLocalNetworkUsageDescription']
         assert info['CFBundleDisplayName']==info['CFBundleName']=='知更鸟'
-        assert info['CFBundleShortVersionString']=='1.1' and info['CFBundleVersion']=='2' and info['NSFaceIDUsageDescription']
+        assert info['CFBundleShortVersionString']=='1.2' and info['CFBundleVersion']=='5' and info['NSFaceIDUsageDescription']
         assert (app/'Collection.shortcut').read_bytes()==(ROOT/'ios/Local/Collection.shortcut').read_bytes()
         assert b'SaveLocalNotice' in (app/'Metadata.appintents/extract.actionsdata').read_bytes()
-        print('PASS: 知更鸟 1.1 (2), app metadata, shortcut and intent')
+        print('PASS: 知更鸟 1.2 (5), app metadata, shortcut and intent')
         runtimes=json.loads(sim('list','runtimes','-j'))['runtimes']
         choices=[r for r in runtimes if r['isAvailable'] and '.iOS-' in r['identifier'] and int(r['version'].split('.')[0])>=17]
         if not choices:

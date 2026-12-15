@@ -61,7 +61,6 @@ struct PrivacyControls: View {
             })).disabled(lock.busy)
             if let error = lock.error { Text(error).font(.footnote).foregroundStyle(.secondary) }
         } header: { Text("应用锁") }
-          footer: { Text("切到后台后锁定知更鸟界面，不会阻止快捷指令写入。暂存目录仍能在「文件」中访问。") }
     }
 }
 

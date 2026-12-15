@@ -184,16 +184,11 @@ final class LocalStore: ObservableObject {
             issue = Self.message(error)
         }
     }
-    func configure(_ value: ModelCredential?) async throws {
-        runner.stop()
-        try await library.setCredential(value)
-        await load(scan: false)
-    }
-    func clear(all: Bool) async {
+    func clear() async {
         do {
             runner.stop(reset: true)
-            try await library.clear(all)
-            if all { stopRetry(); lastImport = nil; lastScan = nil; scanError = false }
+            try await library.clear()
+            stopRetry(); lastImport = nil; lastScan = nil; scanError = false
             await load(scan: false)
         } catch { issue = Self.message(error) }
     }
@@ -305,36 +300,56 @@ struct OnDemand<Value: Sendable, Content: View>: View {
     }
 }
 
+private struct GroupRequest: Equatable {
+    let revision: UUID
+    let key: String
+    let app: String?
+}
+
 private struct GroupsView: View {
     @EnvironmentObject private var store: LocalStore
     @State private var query = ""
     @State private var matches = Matches()
-    @State private var active: PageRequest?
+    @State private var active: GroupRequest?
+    @State private var app: String?
+    @State private var sources: [String] = []
+    @State private var scopedCount = 0
     @State private var visible: [GroupPreview] = []
     @State private var scanning = false
     @State private var more = false
-    private var request: PageRequest { PageRequest(revision: store.data.revision, key: query.trimmed) }
+    private var request: GroupRequest { GroupRequest(revision: store.data.revision, key: query.trimmed, app: app) }
 
-    private func update(_ ticket: PageRequest) async {
+    private func update(_ ticket: GroupRequest) async {
         if active == ticket && !scanning && matches.watermark == store.data.watermark { return }
         let page = store.data
-        let reuse = active?.key == ticket.key && matches.epoch == page.scope.reset
+        let reuse = active?.key == ticket.key && active?.app == ticket.app && matches.epoch == page.scope.reset
         let result = reuse ? matches : Matches(epoch: page.scope.reset, watermark: page.watermark)
         matches = result; active = ticket; more = false
-        scanning = !ticket.key.isEmpty && !result.complete
+        if !reuse { visible = []; scopedCount = 0 }
+        scanning = !ticket.key.isEmpty ? !result.complete : ticket.app != nil
         do {
             if ticket.key.isEmpty {
-                if reuse && visible.count > 40 {
+                let count: Int
+                if let app = ticket.app { count = try await store.library.groupCount(app: app) }
+                else { count = page.threads }
+                guard !Task.isCancelled, request == ticket else { return }
+                if reuse && !visible.isEmpty && (visible.count > 40 || ticket.app != nil) {
                     let changes = try await store.library.changedGroups(from: result.watermark, through: page.watermark)
                     guard !Task.isCancelled, request == ticket else { return }
-                    visible = GroupPreview.merged(visible, changes, limit: max(visible.count, 40))
+                    let scoped = changes.filter { ticket.app == nil || $0.first.app == ticket.app }
+                    if !scoped.isEmpty { visible = GroupPreview.merged(visible, scoped, limit: max(visible.count, 40)) }
+                } else if let app = ticket.app {
+                    let rows = try await store.library.groups(after: nil, app: app)
+                    guard !Task.isCancelled, request == ticket else { return }
+                    visible = rows
                 } else { visible = page.groups }
+                scopedCount = count
             } else {
-                if !reuse { visible = []; try await Task.sleep(for: .milliseconds(250)) }
+                if !reuse { try await Task.sleep(for: .milliseconds(250)) }
                 var published = ContinuousClock.now
                 while !result.complete {
                     try Task.checkCancellation()
-                    let chunk = try await store.library.search(ticket.key, after: result.cursor, through: result.watermark)
+                    let chunk = try await store.library.search(ticket.key, after: result.cursor, through: result.watermark, app: ticket.app)
                     guard matches === result, request == ticket, !Task.isCancelled else { return }
                     result.include(chunk.hits); result.cursor = chunk.next; result.complete = chunk.next == nil
                     if result.complete || published.duration(to: .now) > .milliseconds(140) {
@@ -342,7 +357,7 @@ private struct GroupsView: View {
                     }
                 }
                 if result.watermark != page.watermark {
-                    let hits = try await store.library.matches(ticket.key, from: result.watermark, through: page.watermark)
+                    let hits = try await store.library.matches(ticket.key, from: result.watermark, through: page.watermark, app: ticket.app)
                     guard matches === result, request == ticket, !Task.isCancelled else { return }
                     if !hits.isEmpty { result.merge(hits); visible = result.visible }
                 }
@@ -359,7 +374,7 @@ private struct GroupsView: View {
         defer { if matches === result { more = false } }
         do {
             if ticket.key.isEmpty {
-                let extra = try await store.library.groups(after: Position(last.first))
+                let extra = try await store.library.groups(after: Position(last.first), app: ticket.app)
                 guard request == ticket, matches === result else { return }
                 visible.append(contentsOf: extra)
             } else {
@@ -376,28 +391,16 @@ private struct GroupsView: View {
     }
     var body: some View {
         let ticket = request
-        let same = active?.key == ticket.key && matches.epoch == store.data.scope.reset
-        let groups = same ? visible : (ticket.key.isEmpty ? store.data.groups : [])
-        let count = ticket.key.isEmpty ? store.data.threads : (same ? matches.total : 0)
-        let pinned = ticket.key.isEmpty ? store.data.watched : []
+        let same = active?.key == ticket.key && active?.app == ticket.app && matches.epoch == store.data.scope.reset
+        let groups = same ? visible : (ticket.key.isEmpty && app == nil ? store.data.groups : [])
+        let count = ticket.key.isEmpty ? (app == nil ? store.data.threads : scopedCount) : (same ? matches.total : 0)
+        let pinned = ticket.key.isEmpty ? store.data.watched.filter { app == nil || $0.first.app == app } : []
         let pinnedIDs = Set(pinned.map(\.id))
         NavigationStack {
             List {
-                if let latest = store.data.latest {
-                    let stale = latest.date.timeIntervalSinceNow < -86400
-                    let receipt = [store.data.intake.lastFile, store.data.intake.lastAction].compactMap { $0 }.max()
-                    Section {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("来源最近记录：\(displayTimestamp(latest.date))").font(.footnote.weight(.medium))
-                            if stale {
-                                Text("最近 24 小时没有新记录。可以在设置中查看各应用的收集时间。")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            } else if let receipt {
-                                Text("最近收集：\(displayTimestamp(receipt))").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }.foregroundStyle(stale ? Color.orange : Color.primary)
-                    }
-                }
+                searchBar
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                    .listRowBackground(Color.clear)
                 if store.scanError || (store.lastImport?.failed ?? 0) > 0 {
                     NavigationLink { IntakeDiagnostics() } label: {
                         Label(store.scanError ? "无法检查收集目录" : "\(store.lastImport?.failed ?? 0) 个文件未处理，查看原因", systemImage: "exclamationmark.triangle")
@@ -428,18 +431,51 @@ private struct GroupsView: View {
                     }
                 } header: {
                     HStack { Text("消息分组"); Spacer(); if store.ready { Text("共 \(count) 组") } }
-                } footer: {
-                    if store.ready {
-                        let policy = store.data.retention
-                        Text(policy == .forever ? "仅保存在本机，不自动清除。" : "本机保留最近 \(policy.rawValue) 天。")
-                    }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("分组")
+            .listSectionSpacing(12)
+            .contentMargins(.top, 4, for: .scrollContent)
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("分组").navigationBarTitleDisplayMode(.inline)
             .task(id: ticket) { await update(ticket) }
-            .searchable(text: $query, prompt: "搜索发送者、正文或应用")
+            .task(id: PageRequest(revision: store.data.scope.reset, key: String(store.data.apps))) {
+                do {
+                    let names = try await store.library.sources().apps.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                    guard !Task.isCancelled else { return }
+                    sources = names
+                    if let app, !names.contains(app) { self.app = nil }
+                } catch { if !Task.isCancelled { store.issue = LocalStore.message(error) } }
+            }
             .refreshable { await store.load() }
+        }
+    }
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField(app == nil ? "搜索发送者、正文或应用" : "搜索当前应用", text: $query)
+                    .submitLabel(.search).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("groups.search")
+                if !query.isEmpty {
+                    Button { query = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }.buttonStyle(.borderless).accessibilityLabel("清空搜索")
+                }
+            }.padding(.horizontal, 12).frame(minHeight: 40)
+                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+            Menu {
+                Picker("筛选应用", selection: $app) {
+                    Text("全部应用").tag(String?.none)
+                    ForEach(sources, id: \.self) { name in Text(verbatim: name).tag(Optional(name)) }
+                }.pickerStyle(.inline)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: app == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                        .font(.title2)
+                    if let app { Text(verbatim: app).lineLimit(1).font(.subheadline.weight(.medium)).frame(maxWidth: 82) }
+                }.frame(minWidth: 44, minHeight: 44)
+            }.buttonStyle(.borderless).accessibilityLabel("筛选应用").accessibilityValue(app ?? "全部应用")
         }
     }
 }
