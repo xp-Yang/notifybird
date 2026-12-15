@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-struct Position: Equatable {
+struct Position: Hashable {
     let stamp: Double
     let id: String
     init(_ entry: Entry) { stamp = entry.date.timeIntervalSinceReferenceDate; id = entry.id }
@@ -13,7 +13,10 @@ struct GroupPreview: Identifiable {
     var id: String { first.thread }
 }
 struct Overview {
-    let revision = UUID()
+    var revision = UUID() // inbox rows only, not saved readings or diagnostics
+    var scope = PageScope()
+    var watched: [GroupPreview] = []
+    var watermark = 0
     var retention: Retention = .forever
     var intake = IntakeLog()
     var progress = CaptureTrial.Progress()
@@ -22,12 +25,11 @@ struct Overview {
     var latest: Entry?
     var groups: [GroupPreview] = []
 }
-// Only the latest reading per group belongs on the daily screen. Opening
-// the timeline is the only reason to request the older versions as well.
+// Only one successful reading per group and Beijing day.
 struct DailyPage {
     var entries: [Entry] = []
     var readings: [String: SavedReading] = [:]
-    var counts: [String: Int] = [:]
+    var failed: Set<String> = []
 }
 struct SourceSummary {
     struct Source { let count: Int; let date: Date }
@@ -61,18 +63,24 @@ extension LocalVault {
             // A scan updates its diagnostic timestamp, not content. Only skip
             // page queries if neither local mutations nor another connection
             // changed the data, and the active trial has not changed.
-            var generation: Int64 = -1, external: Int64 = -1
-            try execute("SELECT generation FROM totals WHERE n=1") { generation = sqlite3_column_int64($0, 0) }
+            var generation: Int64 = -1, external: Int64 = -1, total = 0
+            try execute("SELECT generation,messages FROM totals WHERE n=1") {
+                generation = sqlite3_column_int64($0, 0); total = Int(sqlite3_column_int64($0, 1))
+            }
             try execute("PRAGMA data_version") { external = sqlite3_column_int64($0, 0) }
             guard generation >= 0, external >= 0 else { throw LocalIssue.storage }
             if let old = cachedOverview {
-                if old.external != external { releaseCache() }
-                else if old.generation == generation, old.page.intake.trial == log.trial,
-                        old.page.retention == page.retention {
-                    var hit = old.page
-                    hit.intake = log
+                let added = total - old.page.total
+                // Each immutable insert advances both counters once. A removal,
+                // an unaccounted write, or a gap forces a clean snapshot.
+                let valid = added >= 0 && added <= 2048 && generation - old.generation == Int64(added + pages.writes)
+                    && (external == old.external || added > 0) && old.page.intake.trial == log.trial
+                if valid, var hit = try increment(old.page, added: added) {
+                    hit.retention = page.retention; hit.intake = log
+                    cachedOverview = (generation, external, hit)
                     return hit
                 }
+                releaseCache()
             }
             page.intake = log
             if let trial = log.trial {
@@ -95,6 +103,8 @@ extension LocalVault {
                 page.latest = try self.entry(String(cString: id), cache: true)
             }
             page.groups = try groups()
+            page.watched = try watchedGroups()
+            try execute("SELECT max(rowid) FROM entry") { page.watermark = Int(sqlite3_column_int64($0,0)) }
             cachedOverview = (generation, external, page)
             return page
         }
@@ -120,6 +130,12 @@ extension LocalVault {
         guard result.allSatisfy({ $0.thread == thread }) else { throw LocalIssue.storage }
         return result
     }
+    func hasEarlier(_ thread: String, than position: Position) throws -> Bool {
+        var found = false
+        try execute("SELECT 1 FROM entry_ix WHERE thread=? AND (stamp,id)<(?,?) LIMIT 1",
+                    [.blob(token("thread", thread))] + position.bindings) { _ in found = true }
+        return found
+    }
     func messageCount(_ thread: String) throws -> Int {
         var count = 0
         try execute("SELECT qty FROM head WHERE scope=0 AND token=?", [.blob(token("thread", thread))]) {
@@ -129,18 +145,18 @@ extension LocalVault {
     }
     // Preserve substring, case, locale and Chinese matching. No FTS plaintext,
     // no persisted search terms. Yield to the actor between small keyset scans.
-    func search(_ term: String, after: Position?) throws -> SearchBatch {
+    func search(_ term: String, after: Position?, through ceiling: Int = Int.max) throws -> SearchBatch {
         var batch = SearchBatch()
         guard !term.isEmpty else { return batch }
-        let seek = after == nil ? "" : " WHERE (i.stamp,i.id)<(?,?)"
+        let seek = after == nil ? "" : " AND (i.stamp,i.id)<(?,?)"
         var scanned = 0
         try execute("""
-            SELECT e.id,e.data FROM entry_ix i JOIN entry e ON e.id=i.id\(seek)
+            SELECT e.id,e.data FROM entry_ix i JOIN entry e ON e.id=i.id WHERE e.rowid<=?\(seek)
             ORDER BY i.stamp DESC,i.id DESC LIMIT 256
-            """, after?.bindings ?? []) { row in
+            """, [.integer(ceiling)] + (after?.bindings ?? [])) { row in
             try Task.checkCancellation()
             let e: Entry = try self.decode(row, "entry", cache: false)
-            if [e.app, e.title, e.sender, e.body].contains(where: { $0.localizedCaseInsensitiveContains(term) }) {
+            if e.contains(term) {
                 batch.hits.append(e)
             }
             scanned += 1
@@ -181,20 +197,31 @@ extension LocalVault {
             return RetentionChange(previous: previous, policy: policy, today: today, entries: entries, versions: versions)
         }
     }
-    // Only the selected Beijing day. Preserve chronological order and the full
-    // eligible input for explicit model previews instead of sampling a UI page.
+    func markFailure(_ input: ReadingInput) throws {
+        guard let id = input.basis.last else { return }
+        try execute("INSERT OR REPLACE INTO retry(grp,eid) VALUES(?,?)", [.blob(token("report",input.group)),.text(id)])
+        pages.failed(input)
+    }
+    // Only the selected Beijing day, with the current reading per thread.
     func daily(_ day: Int) throws -> DailyPage {
         try transaction {
             var page = DailyPage()
             page.entries = try rows("SELECT id,data FROM entry WHERE day=?", [.integer(day)], "entry")
-            page.entries.sort { ($0.date, $0.id) > ($1.date, $1.id) }
+            page.entries.sort(by: Entry.newer)
+            var anchors = Set<String>()
+            try execute("SELECT e.id FROM entry e JOIN retry t ON t.eid=e.id WHERE e.day=?", [.integer(day)]) { row in
+                guard let id = sqlite3_column_text(row,0) else { throw LocalIssue.storage }
+                anchors.insert(String(cString: id))
+            }
+            if !anchors.isEmpty {
+                page.failed = Set(page.entries.lazy.filter { anchors.contains($0.id) }.map(\.reportID))
+            }
             try execute("""
-                SELECT r.id,r.data,h.qty FROM reading r JOIN version_ix v ON v.id=r.id
+                SELECT r.id,r.data FROM reading r JOIN version_ix v ON v.id=r.id
                 JOIN report_head h ON h.grp=v.grp AND h.seq=v.seq WHERE r.day=?
                 """, [.integer(day)]) { row in
                 let saved: SavedReading = try self.decode(row, "reading")
                 page.readings[saved.group] = saved
-                page.counts[saved.group] = Int(sqlite3_column_int64(row, 2))
             }
             return page
         }

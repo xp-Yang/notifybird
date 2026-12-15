@@ -53,9 +53,10 @@ final class LocalStore: ObservableObject {
     @Published private(set) var today = InboxDay.number()
     @Published var issue: String?
     @Published var tab = 0
-    @Published private(set) var analyzing: String?
-    @Published var failure: (group: String, message: String)?
-    private var activeRequest: UUID?
+    @Published private(set) var batch = BatchStatus()
+    @Published var testing = false
+    lazy var runner = BatchRunner(library: library, changed: { [weak self] in self?.batch = $0 },
+                                  saved: { [weak self] in await self?.load(scan: false) })
     private var refreshID = UUID()
     let library = LocalLibrary.shared
     private var locked = false
@@ -102,7 +103,8 @@ final class LocalStore: ObservableObject {
             locked = true
             refreshID = UUID()
             data = Overview(); ready = false; lastImport = nil
-            cancel()
+            runner.stop(reset: true); model = nil
+            Task { await library.cancel() }
         }
         Task { await library.releaseCache() }
     }
@@ -154,6 +156,7 @@ final class LocalStore: ObservableObject {
         }
     }
     func delete(_ id: String) {
+        runner.stop(reset: true)
         Task {
             do { try await library.delete(id); await load(scan: false) }
             catch { issue = Self.message(error) }
@@ -173,6 +176,7 @@ final class LocalStore: ObservableObject {
     }
     func applyRetention(_ change: RetentionChange) async {
         do {
+            runner.stop(reset: true)
             try await library.applyRetention(change)
             await load()
         } catch {
@@ -181,35 +185,29 @@ final class LocalStore: ObservableObject {
         }
     }
     func configure(_ value: ModelCredential?) async throws {
+        runner.stop()
         try await library.setCredential(value)
         await load(scan: false)
     }
     func clear(all: Bool) async {
         do {
+            runner.stop(reset: true)
             try await library.clear(all)
-            failure = nil
             if all { stopRetry(); lastImport = nil; lastScan = nil; scanError = false }
             await load(scan: false)
         } catch { issue = Self.message(error) }
     }
-    // Called only from the confirmation button under the exact outbound excerpts.
-    func send(_ input: ReadingInput, to choice: ModelChoice) {
-        guard model == choice, analyzing == nil else { return }
-        let id = UUID()
-        activeRequest = id; analyzing = input.group; failure = nil
-        Task {
-            do {
-                try await library.interpret(input, revision: choice.revision)
-                await load(scan: false)
-            } catch {
-                if activeRequest == id { failure = (input.group, Self.message(error)) }
-            }
-            if activeRequest == id { activeRequest = nil; analyzing = nil }
-        }
+    func start(_ mode: BatchMode, day: Int) {
+        guard !testing, !locked, let model else { return }
+        runner.start(day: day, mode: mode, revision: model.revision)
     }
-    func cancel() {
-        activeRequest = nil; analyzing = nil
-        Task { await library.cancel() }
+    func watches(_ key: String) -> Bool { data.watched.contains { $0.id == key } }
+    func toggleWatch(_ key: String) {
+        let enable = !watches(key)
+        Task {
+            do { try await library.setWatch(key, enabled: enable); await load(scan: false) }
+            catch { issue = Self.message(error) }
+        }
     }
 }
 
@@ -241,6 +239,7 @@ struct NotifyBirdApp: App {
             .privateWhenInactive()
             .onChange(of: phase) { _, newPhase in
                 if newPhase == .background {
+                    store.runner.pause()
                     security.lockIfNeeded()
                     if security.locked { store.releaseCache(lock: true) }
                 }
@@ -277,17 +276,18 @@ struct PageRequest: Equatable {
 struct OnDemand<Value: Sendable, Content: View>: View {
     @EnvironmentObject private var store: LocalStore
     let key: String
+    let revision: UUID?
     let read: (LocalLibrary) async throws -> Value
     @ViewBuilder let content: (Value) -> Content
     @State private var loaded: PageRequest?
     @State private var result: Value?
     @State private var failure: String?
-    init(_ key: String, read: @escaping (LocalLibrary) async throws -> Value,
+    init(_ key: String, revision: UUID? = nil, read: @escaping (LocalLibrary) async throws -> Value,
          @ViewBuilder content: @escaping (Value) -> Content) {
-        self.key = key; self.read = read; self.content = content
+        self.key = key; self.revision = revision; self.read = read; self.content = content
     }
     var body: some View {
-        let request = PageRequest(revision: store.data.revision, key: key)
+        let request = PageRequest(revision: revision ?? store.data.revision, key: key)
         Group {
             if loaded == request, let result { content(result) }
             else if let failure { Text(failure).foregroundStyle(.secondary) }
@@ -298,37 +298,10 @@ struct OnDemand<Value: Sendable, Content: View>: View {
             do {
                 let value = try await read(store.library)
                 try Task.checkCancellation()
-                guard request.revision == store.data.revision else { return }
+                guard request.revision == (revision ?? store.data.revision) else { return }
                 result = value; loaded = request
             } catch is CancellationError {} catch { failure = LocalStore.message(error) }
         }
-    }
-}
-
-// Search remembers only an ID and count for off-screen groups. Scanning the
-// archive must not leave all the matched plaintext messages resident in memory.
-@MainActor private final class Matches {
-    private var index: [String: Int] = [:]
-    private var ids: [String] = []
-    private var counts: [Int] = []
-    private(set) var visible: [GroupPreview] = []
-    var total: Int { ids.count }
-    func include(_ hits: [Entry]) {
-        for e in hits {
-            if let i = index[e.thread] {
-                counts[i] += 1
-                if i < visible.count { visible[i].count = counts[i] }
-            } else {
-                index[e.thread] = ids.count; ids.append(e.id); counts.append(1)
-                if visible.count < 40 { visible.append(GroupPreview(first: e, count: 1)) }
-            }
-        }
-    }
-    func more(_ library: LocalLibrary) async throws {
-        let start = visible.count
-        let entries = try await library.entries(Array(ids.dropFirst(start).prefix(40)))
-        guard visible.count == start else { return }
-        for e in entries { visible.append(GroupPreview(first: e, count: counts[visible.count])) }
     }
 }
 
@@ -343,27 +316,40 @@ private struct GroupsView: View {
     private var request: PageRequest { PageRequest(revision: store.data.revision, key: query.trimmed) }
 
     private func update(_ ticket: PageRequest) async {
-        if active == ticket && !scanning { return }
-        let result = Matches()
-        active = ticket; matches = result; more = false; scanning = !ticket.key.isEmpty
-        visible = scanning ? [] : store.data.groups
-        guard scanning else { return }
+        if active == ticket && !scanning && matches.watermark == store.data.watermark { return }
+        let page = store.data
+        let reuse = active?.key == ticket.key && matches.epoch == page.scope.reset
+        let result = reuse ? matches : Matches(epoch: page.scope.reset, watermark: page.watermark)
+        matches = result; active = ticket; more = false
+        scanning = !ticket.key.isEmpty && !result.complete
         do {
-            try await Task.sleep(for: .milliseconds(250))
-            var cursor: Position?
-            var published = ContinuousClock.now
-            repeat {
-                try Task.checkCancellation()
-                let chunk = try await store.library.search(ticket.key, after: cursor)
-                guard matches === result, request == ticket, !Task.isCancelled else { return }
-                result.include(chunk.hits); cursor = chunk.next
-                if cursor == nil || published.duration(to: .now) > .milliseconds(140) {
-                    visible = result.visible; published = .now
+            if ticket.key.isEmpty {
+                if reuse && visible.count > 40 {
+                    let changes = try await store.library.changedGroups(from: result.watermark, through: page.watermark)
+                    guard !Task.isCancelled, request == ticket else { return }
+                    visible = GroupPreview.merged(visible, changes, limit: max(visible.count, 40))
+                } else { visible = page.groups }
+            } else {
+                if !reuse { visible = []; try await Task.sleep(for: .milliseconds(250)) }
+                var published = ContinuousClock.now
+                while !result.complete {
+                    try Task.checkCancellation()
+                    let chunk = try await store.library.search(ticket.key, after: result.cursor, through: result.watermark)
+                    guard matches === result, request == ticket, !Task.isCancelled else { return }
+                    result.include(chunk.hits); result.cursor = chunk.next; result.complete = chunk.next == nil
+                    if result.complete || published.duration(to: .now) > .milliseconds(140) {
+                        visible = result.visible; published = .now
+                    }
                 }
-            } while cursor != nil
-            scanning = false
+                if result.watermark != page.watermark {
+                    let hits = try await store.library.matches(ticket.key, from: result.watermark, through: page.watermark)
+                    guard matches === result, request == ticket, !Task.isCancelled else { return }
+                    if !hits.isEmpty { result.merge(hits); visible = result.visible }
+                }
+            }
+            result.watermark = page.watermark; scanning = false
         } catch is CancellationError {} catch {
-            if matches === result { scanning = false; store.issue = LocalStore.message(error) }
+            if matches === result { scanning = false; active = nil; store.issue = LocalStore.message(error) }
         }
     }
     private func nextPage() async {
@@ -383,10 +369,18 @@ private struct GroupsView: View {
             }
         } catch { store.issue = LocalStore.message(error) }
     }
+    private func row(_ group: GroupPreview) -> some View {
+        NavigationLink { ThreadView(key: group.id, title: group.first.sender) } label: {
+            GroupRow(group: group, watched: store.watches(group.id))
+        }.contextMenu { WatchButton(key: group.id) }
+    }
     var body: some View {
         let ticket = request
-        let groups = ticket == active ? visible : (ticket.key.isEmpty ? store.data.groups : [])
-        let count = ticket.key.isEmpty ? store.data.threads : (ticket == active ? matches.total : 0)
+        let same = active?.key == ticket.key && matches.epoch == store.data.scope.reset
+        let groups = same ? visible : (ticket.key.isEmpty ? store.data.groups : [])
+        let count = ticket.key.isEmpty ? store.data.threads : (same ? matches.total : 0)
+        let pinned = ticket.key.isEmpty ? store.data.watched : []
+        let pinnedIDs = Set(pinned.map(\.id))
         NavigationStack {
             List {
                 if let latest = store.data.latest {
@@ -415,14 +409,15 @@ private struct GroupsView: View {
                         Label("通知验收 · \(store.data.progress.unique.count)/\(trial.goal) 条", systemImage: "checklist")
                     }
                 }
+                if !pinned.isEmpty {
+                    Section("特别关注") { ForEach(pinned) { group in row(group) } }
+                }
                 Section {
-                    ForEach(groups) { group in
-                        NavigationLink { ThreadView(key: group.id, title: group.first.sender) } label: { GroupRow(group: group) }
-                    }
+                    ForEach(groups.filter { !pinnedIDs.contains($0.id) }) { group in row(group) }
                     if groups.count < count && active == ticket {
                         Button("加载更多分组") { Task { await nextPage() } }.disabled(more)
                     }
-                    if !store.ready || scanning || active != ticket {
+                    if !store.ready || scanning || !same {
                         HStack { Spacer(); ProgressView("正在读取…"); Spacer() }.padding()
                     } else if groups.isEmpty {
                         ContentUnavailableView(query.trimmed.isEmpty ? "暂无消息" : "未找到匹配的消息", systemImage: "tray",
@@ -453,12 +448,25 @@ private func displayTimestamp(_ date: Date) -> String {
     date.formatted(.dateTime.year().month(.twoDigits).day(.twoDigits).hour().minute().locale(Locale(identifier: "zh_CN")))
 }
 
+private struct WatchButton: View {
+    @EnvironmentObject private var store: LocalStore
+    let key: String
+    var body: some View {
+        let active = store.watches(key)
+        Button { store.toggleWatch(key) } label: {
+            Label(active ? "取消特别关注" : "特别关注", systemImage: active ? "star.fill" : "star")
+        }
+    }
+}
+
 private struct GroupRow: View {
     let group: GroupPreview
+    let watched: Bool
     var body: some View {
         let notice = group.first
         VStack(alignment: .leading, spacing: 7) {
             HStack {
+                if watched { Image(systemName: "star.fill").foregroundStyle(.orange).accessibilityLabel("特别关注") }
                 Text(verbatim: notice.app).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(group.count)条").font(.caption).foregroundStyle(.secondary)
@@ -498,11 +506,14 @@ struct ThreadView: View {
     @State private var cursors: [Position] = []
     @State private var generation: UUID?
     var body: some View {
-        let revision = store.data.revision
+        let revision = store.data.scope.reset
         let page = generation == revision ? cursors.count : 0
         let cursor = page == 0 ? nil : cursors.last
-        OnDemand("\(key)\0\(page)", read: { try await $0.messages(key, after: cursor) }) { result in
-            let (items, count) = result
+        // The current historical page stays anchored on new arrivals. Older
+        // pages are keyed by the actual boundary, not by a shifting offset.
+        OnDemand("\(key)\0\(cursor?.id ?? "")", revision: page == 0 ? store.data.scope.thread(key) : revision,
+                 read: { try await $0.messages(key, after: cursor) }) { result in
+            let (items, count, hasOlder) = result
             List {
                 if let first = items.first {
                     Section {
@@ -512,7 +523,7 @@ struct ThreadView: View {
                     ForEach(items) { item in
                         NavigationLink { EntryDetail(id: item.id) } label: { NoticeRow(notice: item) }
                     }
-                    if page * 60 + items.count < count, let last = items.last {
+                    if hasOlder, let last = items.last {
                         Button("查看更早消息") {
                             if generation != revision { cursors = []; generation = revision }
                             cursors.append(Position(last))
@@ -521,6 +532,7 @@ struct ThreadView: View {
                 } else { Text("本组已没有通知。").foregroundStyle(.secondary) }
             }.refreshable { await store.load() }
         }.navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { WatchButton(key: key) } }
     }
 }
 
@@ -530,7 +542,7 @@ struct EntryDetail: View {
     @State private var deleting = false
     let id: String
     var body: some View {
-        OnDemand(id, read: { try await $0.entry(id) }) { item in
+        OnDemand(id, revision: store.data.scope.reset, read: { try await $0.entry(id) }) { item in
             List {
                 if let item {
                     Section {
@@ -551,6 +563,6 @@ struct EntryDetail: View {
         .alert("永久删除这条通知？", isPresented: $deleting) {
             Button("删除", role: .destructive) { store.delete(id); dismiss() }
             Button("取消", role: .cancel) {}
-        } message: { Text("删除会同步移除以这条消息为依据的所有解读版本。") }
+        } message: { Text("删除会同步移除以这条消息为依据的解读。") }
     }
 }

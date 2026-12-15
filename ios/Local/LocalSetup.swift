@@ -90,27 +90,53 @@ struct PrivacyControls: View {
     }
 }
 
+struct CaptureTextFields: View {
+    let manual: Bool
+    var includeSender = false
+    @State private var format = CaptureText()
+    @State private var copied = false
+    var body: some View {
+        let template = includeSender ? format.senderTemplate : format.template(manual: manual)
+        Toggle("从本次通知读取应用名称", isOn: $format.dynamic)
+        if !format.dynamic {
+            TextField("仅监听的应用名称", text: $format.fixed).autocorrectionDisabled()
+            Text("固定名称只适用于单个应用。多应用共用这条自动化时，所有通知都会被标成这个名称。")
+                .font(.footnote).foregroundStyle(.orange)
+        }
+        if !includeSender { Toggle("分别读取标题和正文", isOn: $format.separate) }
+        Text(verbatim: template).font(.body.monospaced()).textSelection(.enabled)
+        Button(copied ? "已复制，请替换方括号占位符" : "复制文本模板") {
+            UIPasteboard.general.setItems([["public.utf8-plain-text": template]],
+                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(180)])
+            copied = true
+        }.disabled(!format.valid).onChange(of: template) { _,_ in copied = false }
+        if format.dynamic {
+            Text("第一行用本次通知的来源应用名称变量，不能写死应用名。若没有这个属性，请为每个应用单独建自动化。")
+        }
+        if includeSender {
+            Text("从同一条通知依次选 App、标题、发件人、正文，末行只写 #。标题或发件人没有值时保留空行，正文可多行。")
+        } else {
+            Text(format.separate ? "把标题和正文分别替换为同一条通知的对应属性。若系统只提供整条通知，可关闭分别读取。" : "第二行插入本次通知变量。整条通知可能无法准确区分发送者和正文。")
+            if manual { Text("保留末尾的结束标记，单独占一行。") }
+        }
+    }
+}
+
 struct CaptureGuide: View {
     @EnvironmentObject private var store: LocalStore
-    @State private var source = "微信"
-    @State private var multi = false
-    @State private var copied = false
     @State private var error: String?
     @State private var exported = false
     @State private var testing = false
     private var log: IntakeLog { store.data.intake }
-    private var template: String { (multi ? "[应用名称]" : source.trimmed) + "\n[通知文本]" }
     var body: some View {
         List {
             Section {
                 NavigationLink { IntakeDiagnostics() } label: {
                     Label("已手动搭好？直接验收", systemImage: "checklist")
                 }
-                Text("已有手动自动化？在「文本」后格式化当前日期，用下方格式生成文件名。改名对象仍选「文本」，保存时关闭覆盖。无需另加模板。")
+                Text("已用 App、标题、发件人、正文和末行 #？文件名以 notify-bird- 开头，保存到「待导入」即可，无需再运行模板。")
                     .font(.subheadline).foregroundStyle(.secondary)
-                Text(verbatim: "yyyyMMddHHmmssSSS").font(.body.monospaced()).textSelection(.enabled)
-                Text("名称：知更鸟-〔格式化后的日期〕.txt。括号处插入日期变量，密集通知可再拼接随机数。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                NavigationLink("手动搭建与文件名格式") { ManualCaptureGuide() }
             }
             Section {
                 Label("还没搭建？使用本机模板", systemImage: "bolt.circle.fill").font(.headline)
@@ -144,15 +170,8 @@ struct CaptureGuide: View {
               footer: { Text("只传入随机测试文字。通过表示保存与导入可用，不代表通知自动化已启用。") }
             Section {
                 Text("在「快捷指令 → 自动化 → ＋ → 收到通知」选择测试来源和「立即运行」。若系统没有通知触发器或不提供文本，无法用此方式读取。")
-                Toggle("从通知变量读取应用名称", isOn: $multi)
-                if !multi { TextField("测试应用名称", text: $source).autocorrectionDisabled() }
                 Text("动作一 · 文本").font(.headline)
-                Text(verbatim: template).font(.body.monospaced()).textSelection(.enabled)
-                Button(copied ? "已复制，记得替换方括号" : "复制两行模板") {
-                    UIPasteboard.general.setItems([["public.utf8-plain-text": template]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(180)])
-                    copied = true
-                }.disabled(!multi && (source.trimmed.isEmpty || source.count > 128 || source.contains("\n")))
-                Text(multi ? "两行分别换成本次通知的应用名称和通知文本变量。没有名称变量时，请单个应用分别配置。" : "第一行写实际应用名。第二行删除方括号和占位文字，插入触发器提供的本次通知变量。")
+                CaptureTextFields(manual: false)
                 Text("动作二 · 运行快捷指令").font(.headline)
                 Text("选择「知更鸟收集」，展开动作，将输入选为动作一的「文本」。不需要再加文件名、结束标记或存储动作。")
                 Button("打开快捷指令") { if let url = URL(string: "shortcuts://") { UIApplication.shared.open(url) } }
@@ -160,11 +179,9 @@ struct CaptureGuide: View {
               footer: { Text("请勿同时使用两个采集方法。若原来的网络上报动作仍开启，它会继续上传通知。") }
             Section {
                 NavigationLink { IntakeDiagnostics() } label: { Label("收集诊断与验收", systemImage: "checklist") }
-                NavigationLink("不用模板，查看手动搭建方式") { ManualCaptureGuide() }
             } header: { Text("4 · 验证真实通知") }
               footer: { Text("先验收 3 条，再分别验证锁屏与划掉知更鸟。不显示正文时，请检查来源应用和系统通知设置。") }
         }.navigationTitle("配置快捷指令").navigationBarTitleDisplayMode(.inline)
-        .onChange(of: template) { _, _ in copied = false }
     }
     private func sendTest() {
         let token = SetupSample.random()

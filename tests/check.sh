@@ -7,7 +7,7 @@ if [[ $(uname -s) != Darwin ]]; then echo 'Needs macOS and the Xcode command-lin
 temp=$(mktemp -d)
 trap 'rm -f "$temp/check"; rmdir "$temp"' EXIT
 plutil -lint ios/Local/Info.plist ios/notifybird.xcodeproj/project.pbxproj
-sources=(ios/Local/Local{Core,Event,Intake,Transfer,Vault,Index,Pages,Model,Library,Action}.swift)
+sources=(ios/Local/Local{Core,Event,Intake,Transfer,Vault,Index,Pages,Cache,Batch,Model,Library,Action}.swift)
 if [[ "${1:-}" == --bench ]]; then
     xcrun swiftc -swift-version 6 -O "${sources[@]}" tests/StorageBench.swift -o "$temp/check"
     "$temp/check" "${2:-100000}"

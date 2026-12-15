@@ -131,8 +131,8 @@ enum DropError: Error, Equatable {
     }
     var reason: String {
         switch self {
-        case .incomplete: return "文件未写完，或缺少末行 #知更鸟结束"
-        case .noNotification: return "没有收到通知正文。若点了播放键，改用真实通知触发；若由通知触发，检查第二行的蓝色变量是否能提供文本。"
+        case .incomplete: return "文件未写完或末行标记不匹配。notify-bird- 文件末行是 #，知更鸟- 文件末行是 #知更鸟结束。"
+        case .noNotification: return "没有收到通知正文。若点了播放键，改用真实通知触发；若由通知触发，检查正文变量是否能提供文本。"
         case .invalidText: return "请检查 UTF-8 编码、应用名和正文"
         case .invalidJSON: return "JSON 格式或事件字段不符合 v1 规范"
         case .expiredTest: return "旧的测试文字已过期，可删除后重新测试"
@@ -141,17 +141,38 @@ enum DropError: Error, Equatable {
         case .expired: return "通知超出所选保留期限，文件仍在待导入目录。可在设置中延长保留期限后重试。"
         case .future: return "时间异常，请检查设备时钟"
         case .conflict: return "事件标识重复但内容不同，原记录未覆盖。请检查来源的事件编号。"
-        case .ambiguousDeletion: return "已删除过同名消息。确认这是新通知后，请在「文件」中改为新的知更鸟-名称.txt，再重新检查。"
+        case .ambiguousDeletion: return "已删除过同名消息。确认这是新通知后，请保留文件名前缀，换用新的文件名再检查。"
         case .storage: return "读写失败，请检查权限、解锁状态和剩余空间"
         case .cleanup: return "已入库或去重，暂存文件未能移除"
         }
     }
 }
 
+// The first field of every text format is always supplied
+// by the trigger (or explicitly set by the owner of a single-app automation).
+struct CaptureText {
+    var dynamic = true
+    var separate = true
+    var fixed = ""
+    var valid: Bool {
+        dynamic || (!fixed.trimmed.isEmpty && !["[应用名称]", "[App]"].contains(fixed.trimmed) && fixed.unicodeScalars.count <= 128 && !fixed.contains(where: \.isNewline))
+    }
+    var senderTemplate: String {
+        (dynamic ? "[App]" : fixed.trimmed) + "\n[标题]\n[发件人]\n[正文]\n#"
+    }
+    func template(manual: Bool) -> String {
+        let app = dynamic ? "[应用名称]" : fixed.trimmed
+        let fields = separate ? "[通知标题]\n[通知正文]" : "[通知文本]"
+        return app + "\n" + fields + (manual ? "\n#知更鸟结束" : "")
+    }
+}
+
 struct LocalDrop {
     // Only accept explicitly configured on-device automations. The filename
     // and the final line must agree; a text file is never a wildcard input.
+    static let senderTag = "notify-bird"
     static func tag(for name: String, additional: String? = Bundle.main.object(forInfoDictionaryKey: "AdditionalDropTag") as? String) -> String? {
+        if name.hasPrefix(senderTag + "-") { return senderTag }
         for tag in ["知更鸟", additional ?? ""] where !tag.isEmpty && name.hasPrefix(tag + "-") { return tag }
         return nil
     }
@@ -183,7 +204,9 @@ struct LocalDrop {
         let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys), options: .skipsHiddenFiles)
         return urls.filter { url in
             let name = url.deletingPathExtension().lastPathComponent
-            guard Self.tag(for: name) != nil, ["txt", "json"].contains(url.pathExtension.lowercased()),
+            let ext = url.pathExtension.lowercased()
+            guard let tag = Self.tag(for: name),
+                  tag == Self.senderTag ? (ext == "txt" && name.count > tag.count + 1) : ["txt", "json"].contains(ext),
                   let values = try? url.resourceValues(forKeys: keys) else { return false }
             return values.isRegularFile == true && values.isSymbolicLink != true
         }.sorted { $0.lastPathComponent < $1.lastPathComponent }
@@ -282,26 +305,56 @@ struct LocalDrop {
         }
         guard let string = String(data: data, encoding: .utf8) else { throw DropError.invalidText }
         guard let tag = Self.tag(for: url.lastPathComponent) else { throw DropError.invalidText }
-        let footer = "\n#\(tag)结束"
+        let senderFormat = tag == Self.senderTag
+        let footer = senderFormat ? "\n#" : "\n#\(tag)结束"
         let text = string.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let normalized = text.hasPrefix("\u{feff}") ? String(text.dropFirst()) : text
+        guard !normalized.hasPrefix("\n") else { throw DropError.invalidText }
         let framed = normalized.trimmingCharacters(in: .newlines)
         guard framed.hasSuffix(footer) else { throw DropError.incomplete }
-        let pair = framed.dropLast(footer.count).split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        guard pair.count == 2, !normalized.hasPrefix("\n") else { throw DropError.invalidText }
-        let app = String(pair[0]).trimmed, notice = String(pair[1]).trimmed
+        let oldID = "file-" + url.lastPathComponent.digest
+        let probe = DropProbe.identify(url.lastPathComponent, data)
+        let id = probe == nil ? vault?.textID(nameID: oldID, date: date, bytes: data) : nil
+        let item: Entry
+        do {
+            let content = framed.dropLast(footer.count)
+            if senderFormat {
+                item = try Self.senderEntry(content, date: date, id: id ?? oldID)
+            } else {
+                item = try Self.legacyEntry(content, name: url.lastPathComponent, tag: tag, footer: footer, date: date, id: id ?? oldID)
+            }
+        } catch LocalIssue.tooLarge { throw DropError.oversized }
+          catch is LocalIssue { throw DropError.invalidText }
+        return Decoded(item: item, bytes: data, probe: probe, filenameID: id == nil ? nil : oldID)
+    }
+
+    // The filename identifies the format only. App/sender can contain hyphens,
+    // and Shortcuts may sanitize or auto-number the file. Never split its name.
+    private static func senderEntry(_ content: Substring, date: Date, id: String) throws -> Entry {
+        let fields = content.split(separator: "\n", maxSplits: 3, omittingEmptySubsequences: false)
+        guard fields.count == 4 else { throw DropError.invalidText }
+        let app = String(fields[0]).trimmed, title = String(fields[1]).trimmed
+        let sender = String(fields[2]).trimmed, body = String(fields[3]).trimmed
+        guard !app.isEmpty else { throw DropError.invalidText }
+        guard !body.isEmpty else { throw DropError.noNotification }
+        guard !["[App]", "[应用名称]"].contains(app), !["[标题]", "[通知标题]"].contains(title),
+              sender != "[发件人]", !["[正文]", "[通知正文]", "[通知文本]"].contains(body) else { throw DropError.template }
+        return try Entry.make(app: app, title: title, body: body, sender: sender, source: .file, date: date, id: id)
+    }
+    private static func legacyEntry(_ content: Substring, name: String, tag: String, footer: String, date: Date, id: String) throws -> Entry {
+        let pair = content.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        guard pair.count == 2 else { throw DropError.invalidText }
+        let app = String(pair[0]).trimmed, payload = String(pair[1])
+        let notice = payload.trimmed
+        guard !app.isEmpty else { throw DropError.invalidText }
         guard !notice.isEmpty else { throw DropError.noNotification }
         guard !notice.hasSuffix(footer) else { throw DropError.template }
-        guard app != "[应用名称]", notice != "[通知文本]", url.lastPathComponent.lowercased() != tag.lowercased() + "-uuid.txt" else { throw DropError.template }
-        do {
-            let oldID = "file-" + url.lastPathComponent.digest
-            let probe = DropProbe.identify(url.lastPathComponent, data)
-            // Probe files are synthetic and have their own idempotency key.
-            let id = probe == nil ? vault?.textID(nameID: oldID, date: date, bytes: data) : nil
-            let item = try Entry.parse(app: app, notification: notice, source: .file, date: date, id: id ?? oldID)
-            return Decoded(item: item, bytes: data, probe: probe, filenameID: id == nil ? nil : oldID)
-        } catch LocalIssue.tooLarge { throw DropError.oversized }
-        catch { throw DropError.invalidText }
+        let fields = payload.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+        guard app != "[应用名称]", notice != "[通知文本]", notice != "[通知正文]",
+              fields.first.map({ String($0).trimmed }) != "[通知标题]",
+              fields.last.map({ String($0).trimmed }) != "[通知正文]",
+              name.lowercased() != tag.lowercased() + "-uuid.txt" else { throw DropError.template }
+        return try Entry.parse(app: app, notification: payload, source: .file, date: date, id: id)
     }
     private func collect(_ urls: [URL], into vault: LocalVault, now: Date) throws -> Outcome {
         var result = Outcome()

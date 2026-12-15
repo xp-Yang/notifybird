@@ -9,7 +9,8 @@ extension LocalVault {
         try transaction {
             var version = -1
             try execute("PRAGMA user_version") { version = Int(sqlite3_column_int($0, 0)) }
-            if version == 1 { return }
+            if version == 2 { return }
+            if version == 1 { try installFeatures(); return }
             guard version == 0 else { throw LocalIssue.storage }
             // No replacement database, no re-encryption, no expiry during the
             // upgrade. Failure or interruption rolls back the DDL and backfill.
@@ -29,8 +30,41 @@ extension LocalVault {
                 try index(saved, id: String(cString: id))
             }
             try execute("PRAGMA foreign_key_check") { _ in throw LocalIssue.storage }
-            try execute("PRAGMA user_version=1")
+            try installFeatures()
         }
+    }
+
+    private func installFeatures() throws {
+        // seq is commit order, not wall time. Collapse only superseded results;
+        // deleting the ciphertext also cascades its source links and counters.
+        // Never prune good results based on a missing or unreadable head.
+        try execute("""
+            SELECT h.grp FROM report_head h LEFT JOIN version_ix v ON h.seq=v.seq AND h.grp=v.grp
+            WHERE v.id IS NULL OR EXISTS (SELECT 1 FROM version_ix x WHERE x.grp=h.grp AND x.seq>h.seq)
+            """) { _ in throw LocalIssue.storage }
+        try execute("""
+            SELECT r.id,r.data FROM report_head h JOIN version_ix v ON h.seq=v.seq
+            JOIN reading r ON r.id=v.id WHERE h.qty>1
+            """) { row in
+            let saved: SavedReading = try self.decode(row, "reading", cache: false)
+            guard let text = sqlite3_column_text(row,0), String(cString: text) == self.readingKey(saved) else {
+                throw LocalIssue.storage
+            }
+        }
+        try execute("""
+            DELETE FROM reading WHERE id IN (SELECT v.id FROM version_ix v
+            JOIN report_head h ON h.grp=v.grp WHERE v.seq<>h.seq)
+            """)
+        try execute("CREATE UNIQUE INDEX one_reading ON version_ix(grp)")
+        try execute("CREATE TABLE watched(token BLOB PRIMARY KEY) WITHOUT ROWID")
+        try execute("CREATE TRIGGER stop_watching AFTER DELETE ON head WHEN OLD.scope=0 BEGIN DELETE FROM watched WHERE token=OLD.token; END")
+        // Opaque group token + source reference only. Neither request nor
+        // response/error text is needed to offer retry after a restart.
+        try execute("CREATE TABLE retry(grp BLOB PRIMARY KEY, eid TEXT NOT NULL REFERENCES entry(id) ON DELETE CASCADE) WITHOUT ROWID")
+        try execute("CREATE INDEX retry_source ON retry(eid)")
+        try execute("CREATE TABLE usage_log(day INTEGER PRIMARY KEY, attempts INTEGER, successes INTEGER, probes INTEGER, tokens INTEGER, metered INTEGER, last REAL)")
+        try execute("PRAGMA foreign_key_check") { _ in throw LocalIssue.storage }
+        try execute("PRAGMA user_version=2")
     }
 
     func index(_ e: Entry) throws {

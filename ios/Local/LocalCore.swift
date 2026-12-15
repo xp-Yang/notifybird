@@ -2,9 +2,11 @@ import Foundation
 import CryptoKit
 
 enum LocalIssue: Error, LocalizedError {
-    case staleRetention, empty, tooLarge, storage, locked, address, key, model, network, invalid, stale, conflict
+    case watchLimit, prompt, staleRetention, empty, tooLarge, storage, locked, address, key, model, network, truncated, invalid, stale, conflict
     var errorDescription: String? {
         switch self {
+        case .watchLimit: return "特别关注最多支持 100 个会话。"
+        case .prompt: return "补充提示词限 2,000 字，请勿填写密钥或敏感信息。"
         case .staleRetention: return "日期或待清除的记录已变化，本次未更改保留期限。请核对后重新选择。"
         case .empty: return "请填写应用名称和通知正文。"
         case .tooLarge: return "通知内容过长或格式不正确。"
@@ -14,6 +16,7 @@ enum LocalIssue: Error, LocalizedError {
         case .key: return "请填写模型 ID 和服务商的原始 API Key，不要加 Bearer。"
         case .model: return "服务商未接受请求。请检查接口、模型、密钥和可用额度。"
         case .network: return "未能连接模型服务。请检查网络或稍后重试。"
+        case .truncated: return "模型回复达到输出上限，未保存。请降低思考强度或简化提示词后重试。"
         case .invalid: return "模型返回的解读未通过格式或引文检查。"
         case .stale: return "消息或配置已变更，请重新选择解读内容。"
         case .conflict: return "同名文件已被修改。请为每条通知使用不同的文件名。"
@@ -100,16 +103,24 @@ struct Entry: Codable, Identifiable, Equatable {
         guard (1...100).contains(who.count), !who.matches(#"^[\d\s./-]+$|^(ftp|tel|mailto)$|[/\\\r\n]|https?"#) else { return nil }
         return (who, String(text[text.index(after: end)...]).trimmed)
     }
-    static func make(app: String, title: String, body: String, source: EntrySource,
+    static func make(app: String, title: String, body: String, sender supplied: String = "", source: EntrySource,
                      date: Date = .now, id: String = UUID().uuidString) throws -> Entry {
         let app = app.trimmed, title = title.trimmed, body = body.trimmed
+        let explicit = supplied.trimmed
         guard !app.isEmpty, !body.isEmpty else { throw LocalIssue.empty }
+        guard explicit.unicodeScalars.count <= 512, !explicit.contains("\0"),
+              !explicit.contains(where: \.isNewline) else { throw LocalIssue.tooLarge }
         guard app.unicodeScalars.count <= 128, title.unicodeScalars.count <= 1024, body.unicodeScalars.count <= 32768,
               !app.matches(#"[\x00-\x1f\x7f\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2066}-\x{2069}]"#), !title.contains("\0"), !body.contains("\0") else { throw LocalIssue.tooLarge }
-        let full = normalized([app, title, body].joined(separator: "\n"))
+        let fields = explicit.isEmpty ? [app, title, body] : [app, title, explicit, body]
+        let full = normalized(fields.joined(separator: "\n"))
         let hide = sensitive(full), name = sensitive(app) ? "已过滤" : app
-        let qq = qq(body, app: app)
-        let sender = hide ? name : qq?.0 ?? (title.isEmpty ? app : title)
+        // The notification's sender is metadata, never part of the body.
+        // Only fall back to legacy parsing when it is actually absent.
+        let sender: String
+        if hide { sender = name }
+        else if !explicit.isEmpty { sender = explicit }
+        else { sender = qq(body, app: app)?.0 ?? (title.isEmpty ? app : title) }
         let kind = hide ? Kind.safety : classify(full)
         return Entry(id: id, date: date, source: source, app: name, title: hide ? "" : title,
                      body: hide ? "［敏感内容已过滤］" : body, sender: sender, kind: kind, hidden: hide)
@@ -117,7 +128,13 @@ struct Entry: Codable, Identifiable, Equatable {
     // A single-line notification is always body text. Never invent a sender from it.
     static func parse(app: String, notification: String, source: EntrySource,
                       date: Date = .now, id: String = UUID().uuidString) throws -> Entry {
-        let raw = notification.replacingOccurrences(of: "\r\n", with: "\n").trimmed
+        let normalized = notification.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        // An empty title field is meaningful. Do not promote line 1 of a
+        // multiline body to a sender when the shortcut supplied no title.
+        if let newline = normalized.firstIndex(of: "\n"), String(normalized[..<newline]).trimmed.isEmpty {
+            return try make(app: app, title: "", body: normalized.trimmed, source: source, date: date, id: id)
+        }
+        let raw = normalized.trimmed
         let parts = raw.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
         let split = parts.count == 2 && parts[0].count <= 1024
         return try make(app: app, title: split ? String(parts[0]) : "", body: split ? String(parts[1]) : raw,

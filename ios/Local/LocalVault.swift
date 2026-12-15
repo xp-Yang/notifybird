@@ -73,10 +73,11 @@ final class LocalVault {
     private let key: SymmetricKey
     private let indexKey: SymmetricKey
     private let decoded = NSCache<NSString, DecodedRecord>()
+    let pages = InboxCache()
     var cachedOverview: (generation: Int64, external: Int64, page: Overview)?
     func releaseCache() {
         decoded.removeAllObjects()
-        cachedOverview = nil
+        cachedOverview = nil; pages.reset()
     }
     #if !os(iOS)
     private(set) var contentDecryptions = 0
@@ -134,7 +135,7 @@ final class LocalVault {
         decoded.totalCostLimit = 8 * 1024 * 1024
         sqlite3_busy_timeout(db, 4000)
         try execute("PRAGMA user_version") { row in
-            guard (0...1).contains(sqlite3_column_int(row, 0)) else { throw LocalIssue.storage }
+            guard (0...2).contains(sqlite3_column_int(row, 0)) else { throw LocalIssue.storage }
         }
         try execute("PRAGMA foreign_keys=ON")
         try execute("PRAGMA secure_delete=ON")
@@ -405,7 +406,7 @@ final class LocalVault {
         defer { releaseCache() }
         try transaction {
             guard let e = try entry(id) else { return }
-            // Revoke every dependent version, not unrelated earlier readings.
+            // Revoke the reading only when this message is part of its basis.
             try execute("DELETE FROM reading WHERE id IN (SELECT rid FROM basis WHERE eid=?)", [.text(id)])
             if e.source == .file || e.source == .archive {
                 let retired = id.hasPrefix("file-") ? try filteredTag(id, e) : id
@@ -414,14 +415,21 @@ final class LocalVault {
             try execute("DELETE FROM entry WHERE id=?", [.text(id)])
         }
     }
-    func clearReadings() throws { releaseCache(); try execute("DELETE FROM reading") }
+    private func removeReports() throws {
+        releaseCache()
+        try execute("DELETE FROM retry")
+        try execute("DELETE FROM reading")
+    }
+    func clearReadings() throws { try transaction { try removeReports() } }
     func clear() throws {
         try transaction {
-            try clearReadings()
+            try removeReports()
             try execute("DELETE FROM entry")
             try execute("DELETE FROM retired")
             try execute("DELETE FROM intake")
             try execute("DELETE FROM preference")
+            try execute("DELETE FROM watched")
+            try execute("DELETE FROM usage_log")
         }
     }
     // An absent preference means unlimited retention. Fail closed on decoding errors.
@@ -489,7 +497,7 @@ final class LocalVault {
         let ids = Set(input.basis)
         let entries = try input.basis.compactMap { try entry($0) }
         guard entries.count == ids.count, ReadingInput(entries) == input else { throw LocalIssue.stale }
-        if let last = try versions(input.group, latestOnly: true).first, !Set(last.basis).isStrictSubset(of: ids) { throw LocalIssue.stale }
+        if let last = try versions(input.group, latestOnly: true).first, !Set(last.basis).isSubset(of: ids) { throw LocalIssue.stale }
     }
     func store(_ result: Reading, for input: ReadingInput, revision: String, model: String? = nil, now: Date = .now) throws {
         try transaction {
@@ -499,8 +507,18 @@ final class LocalVault {
                                       shortened: input.shortened, created: now, result: result, revision: revision,
                                       versionID: UUID(), model: model)
             let id = readingKey(record)
+            // Authentication and source validation above must finish BEFORE the
+            // replacement. Rollback restores both the record and its basis.
+            let prior = try versions(input.group, latestOnly: true).first
+            if let prior {
+                let oldID = readingKey(prior)
+                try execute("DELETE FROM reading WHERE id=?", [.text(oldID)])
+                decoded.removeObject(forKey: ("reading:" + oldID) as NSString)
+            }
             try execute("INSERT INTO reading(id,day,data) VALUES (?,?,?)", [.text(id), .integer(input.day), .blob(try seal(record, "reading:" + id))])
             try index(record, id: id)
+            try execute("DELETE FROM retry WHERE grp=?", [.blob(token("report",input.group))])
+            if cachedOverview != nil { pages.wrote(record, replacing: prior != nil) }
         }
     }
 }

@@ -57,6 +57,8 @@ private actor ModelSpy {
         try vectors()
         try summaries()
         try ingestion(dir)
+        try sourceFields(dir)
+        try senderEnvelope(dir)
         try reusedSlots(dir)
         try acceptance(dir)
         try persistence(dir)
@@ -67,7 +69,12 @@ private actor ModelSpy {
         try indexedReadings(dir)
         try migration(dir)
         try boundaries()
+        try presets()
+        try await thinkingDraft(dir)
         try await inference(dir)
+        try pageDeltas(dir)
+        try collapseVersions(dir)
+        try await batches(dir)
     }
 
     static func vectors() throws {
@@ -115,6 +122,107 @@ private actor ModelSpy {
         require(LocalDigest.excerpts([latest, duplicate]).count == 1)
         require(LocalDigest.excerpts([hidden]).isEmpty)
         print("PASS: offline excerpts follow arrival order, coalesce repeats and omit hidden content")
+    }
+
+    static func sourceFields(_ dir: URL) throws {
+        var form = CaptureText()
+        require(form.valid && form.template(manual: false) == "[应用名称]\n[通知标题]\n[通知正文]")
+        let format = form.template(manual: true)
+        require(format == form.template(manual: false) + "\n#知更鸟结束")
+        form.dynamic = false
+        require(!form.valid)
+        form.fixed = "单一来源"; form.separate = false
+        require(form.valid && form.template(manual: false) == "单一来源\n[通知文本]")
+        let path = dir.appendingPathComponent("origin.db"), key = SymmetricKey(size: .bits256)
+        let db = try LocalVault(url: path, key: key)
+        let folder = try LocalVault.folder(dir.appendingPathComponent("sources", isDirectory: true))
+        let drop = LocalDrop(folder: folder)
+        func stage(_ i: Int, _ app: String, _ title: String, _ body: String) throws {
+            let text = format.replacingOccurrences(of: "[应用名称]", with: app)
+                .replacingOccurrences(of: "[通知标题]", with: title).replacingOccurrences(of: "[通知正文]", with: body)
+            try Data(text.utf8).write(to: folder.appendingPathComponent("知更鸟-source-\(i).txt"))
+        }
+        let article = "同一条新闻中提到微信和 QQ。"
+        try stage(1, "独立资讯", "演示标题", article)
+        try stage(2, "微信", "演示标题", article)
+        try stage(3, "独立资讯", "", "第一段\n第二段")
+        try stage(4, "资讯二", "[通知标题]", "测试正文")
+        try stage(5, "微信", "示例", "[通知正文]")
+        try stage(6, "[应用名称]", "示例", "测试正文")
+        let outcome = try drop.collect(into: db)
+        require(outcome.imported == 3 && outcome.failed == 3 && outcome.problems.allSatisfy { $0.reason == .template })
+        let entries = try db.snapshot().entries
+        let two = entries.filter { $0.body == article }
+        require(Set(two.map(\.app)) == ["独立资讯","微信"] && Set(two.map(\.thread)).count == 2)
+        require(entries.contains { $0.sender == "独立资讯" && $0.title.isEmpty && $0.body == "第一段\n第二段" })
+        let sources = try db.sources()
+        require(sources.apps["独立资讯"]?.count == 2 && sources.apps["微信"]?.count == 1)
+        require(try Entry.parse(app: "独立资讯", notification: "微信\n" + article, source: .shortcut).app == "独立资讯")
+        print("PASS: dynamic source default, app/title/body, same content in two apps, empty title, multiline body, legacy mode and missed placeholders")
+    }
+
+    static func senderEnvelope(_ dir: URL) throws {
+        let template = CaptureText().senderTemplate
+        require(template == "[App]\n[标题]\n[发件人]\n[正文]\n#")
+        let path = dir.appendingPathComponent("sender.db")
+        let db = try LocalVault(url: path, key: SymmetricKey(size: .bits256))
+        let folder = try LocalVault.folder(dir.appendingPathComponent("sender-drop", isDirectory: true))
+        let drop = LocalDrop(folder: folder), fm = FileManager.default
+        let sampleDate = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970) - 4)
+        @discardableResult func stage(_ file: String, _ text: String) throws -> URL {
+            let url = folder.appendingPathComponent(file)
+            try Data(text.utf8).write(to: url)
+            try fm.setAttributes([.modificationDate: sampleDate], ofItemAtPath: url.path)
+            return url
+        }
+        let name = "notify-bird-微信-样例甲-乙-2026年12月15日 13.30-2.txt"
+        let text = "\u{feff}微信\r\n合成讨论组\r\n样例甲-乙\r\n请确认时间。\r\n#\r\n下一段内容。\r\n#\r\n"
+        try stage(name, text)
+        try stage("notify-bird-文件名不作来源-1.txt", "币界网\n合成讨论组\n样例甲-乙\n关于微信的消息。\n#")
+        try stage("notify-bird-2.txt", "QQ\n群组\n独立发件人\n其他前缀：请确认评审时间。\n#")
+        try stage("notify-bird-3.txt", "QQ\n群组\n\n回退发件人：补充原文。\n#")
+        try stage("notify-bird-4.TXT", "Discord\n备用标题\n\n需要单独保留。\n#")
+        try stage("notify-bird-5.txt", "Telegram\n\n\n第一段\n第二段\n#")
+        try stage("notify-bird-6.txt", "抖音\n\n动态作者\n新发布的内容。\n#")
+        try stage("notify-bird-7.txt", "微信\n私密标题\n验证码 123456\n不要保存这条正文。\n#")
+        try stage("知更鸟-兼容.txt", "微信\n原始标题\n原始第一行\n第二行\n#知更鸟结束")
+        let first = try drop.collect(into: db)
+        require(try first.imported == 9 && first.failed == 0 && !drop.hasCandidates())
+        let entries = try db.snapshot().entries
+        let same = entries.filter { $0.sender == "样例甲-乙" }
+        require(Set(same.map(\.app)) == ["微信","币界网"] && Set(same.map(\.thread)).count == 2)
+        let chat = same.first { $0.app == "微信" }!
+        require(chat.title == "合成讨论组" && chat.body == "请确认时间。\n#\n下一段内容。" && chat.date == sampleDate)
+        require(ReadingInput([chat])?.lines == [chat.body])
+        require(entries.contains { $0.app == "QQ" && $0.sender == "独立发件人" && $0.body.hasPrefix("其他前缀：") })
+        require(entries.contains { $0.sender == "回退发件人" })
+        require(entries.contains { $0.sender == "备用标题" && $0.body == "需要单独保留。" })
+        require(entries.contains { $0.sender == "Telegram" && $0.title.isEmpty && $0.body == "第一段\n第二段" })
+        require(entries.contains { $0.sender == "动态作者" && $0.title.isEmpty })
+        require(entries.contains { $0.hidden && $0.title.isEmpty && $0.sender == "微信" && $0.excerpt == nil })
+        require(entries.contains { $0.sender == "原始标题" && $0.body == "原始第一行\n第二行" })
+        require(try db.overview().apps == 6 && db.messageCount(chat.thread) == 1)
+        let persisted = try Data(contentsOf: path)
+        for literal in [name,"样例甲-乙","合成讨论组","请确认时间。","验证码 123456"] { require(persisted.range(of: Data(literal.utf8)) == nil) }
+        try stage(name, text)
+        require(try drop.collect(into: db).duplicate == 1)
+        try stage(name, "微信\n合成讨论组\n样例甲-乙\n同名文件新内容。\n#")
+        require(try drop.collect(into: db).imported == 1 && db.messageCount(chat.thread) == 2)
+        try stage("notify-bird-a.txt", "微信\n标题\n发送者\n正文末尾#")
+        try stage("notify-bird-b.txt", "微信\n标题\n发送者\n#")
+        try stage("notify-bird-c.txt", "微信\n标题\n发送者\n\n#")
+        try stage("notify-bird-d.txt", "微信\n标题\n[发件人]\n真实文字\n#")
+        try stage("notify-bird-e.txt", "\n标题\n发件人\n缺少应用名\n#")
+        try stage("知更鸟-错误格式.txt", "微信\n标题\n发送者\n消息正文\n#")
+        let ignore = try stage("notify-bird-f.json", "unrelated")
+        let other = try stage("其他文件.txt", text)
+        let pending = try drop.collect(into: db)
+        require(pending.failed == 6 && pending.imported == 0 && pending.retryable)
+        require(pending.problems.contains { $0.reason == .template } && pending.problems.contains { $0.reason == .noNotification })
+        require(try fm.contentsOfDirectory(atPath: folder.path).count == 8)
+        try drop.purge()
+        require(fm.fileExists(atPath: ignore.path) && fm.fileExists(atPath: other.path))
+        print("PASS: notify-bird TXT, App/title/sender/body, six sources, multiline and blank fields, redaction, legacy framing, replay and invalid-file isolation")
     }
 
     static func ingestion(_ dir: URL) throws {
@@ -301,7 +409,7 @@ private actor ModelSpy {
             require(disk.range(of: Data(raw.utf8)) == nil)
         }
         require(saved.remaining(in: ReadingInput(items)!) == 26)
-        rejects { try db.store(answer, for: frozen, revision: "a") }
+        try db.store(answer, for: frozen, revision: "a")
         let last = items.last!
         try db.delete(last.id)
         require(try db.snapshot().readings.count == 1)
@@ -332,25 +440,25 @@ private actor ModelSpy {
             if index == 3 { break }
             let input = ReadingInput(Array(items.prefix(index + 1)))!
             try db.store(answer, for: input, revision: "r-\(index)", model: "demo-local", now: stamp)
-            rejects { try db.store(answer, for: input, revision: "again") }
+            try db.store(answer, for: input, revision: "r-\(index)", model: "demo-local", now: stamp)
         }
         let reopened = try LocalVault(url: path, key: key)
         let current = try reopened.snapshot()
         let all = ReadingInput(items)!, group = all.group
         let history = current.history[group]!
-        require(current.readings.count == 2 && current.versionCount == 4 && current.readings[group] == history.first)
-        require(history.map(\.revision) == ["r-2", "r-1", "r-0"] && Set(history.map(\.id)).count == 3)
-        require(history.map(\.included) == [3,2,1] && history.compactMap { $0.remaining(in: all) } == [1,2,3])
+        require(current.readings.count == 2 && current.versionCount == 2 && current.readings[group] == history.first)
+        require(history.map(\.revision) == ["r-2"] && Set(history.map(\.id)).count == 1)
+        require(history.map(\.included) == [3] && history.compactMap { $0.remaining(in: all) } == [1])
         require(history.allSatisfy { $0.model == "demo-local" })
         let data = try Data(contentsOf: path)
         for literal in ["demo-local", answer.summary, answer.evidence, group] { require(data.range(of: Data(literal.utf8)) == nil) }
         try reopened.delete(items[1].id)
         let fallback = try reopened.snapshot()
-        require(fallback.history[group] == [history[2]] && fallback.readings[group] == history[2])
-        require(fallback.versionCount == 2 && fallback.readings[other.reportID] != nil)
+        require(fallback.history[group] == nil && fallback.readings[group] == nil)
+        require(fallback.versionCount == 1 && fallback.readings[other.reportID] != nil)
         let next = ReadingInput([items[0], items[2], items[3]])!
         try reopened.store(answer, for: next, revision: "after-delete")
-        require(try reopened.snapshot().versionCount == 3)
+        require(try reopened.snapshot().versionCount == 2)
         try reopened.clearReadings()
         let empty = try reopened.snapshot()
         require(empty.entries.count == 4 && empty.readings.isEmpty && empty.history.isEmpty)
@@ -359,7 +467,7 @@ private actor ModelSpy {
         try reopened.applyRetention(RetentionChange(.days30, in: reopened.snapshot(), today: all.day))
         require(try reopened.snapshot(today: all.day + 29).versionCount == 1)
         require(try reopened.snapshot(today: all.day + 30).history.isEmpty)
-        print("PASS: append-only encrypted history, commit order, offline counts, targeted deletion, fallback, reset and expiry")
+        print("PASS: atomic encrypted replacement, commit order, offline counts, targeted deletion, no fallback, reset and expiry")
     }
 
     static func retention(_ dir: URL) throws {
@@ -392,7 +500,7 @@ private actor ModelSpy {
         }
         let reopened = try LocalVault(url: url, key: key)
         let future = try reopened.snapshot(today: today + 3650)
-        require(future.retention == .forever && future.versionCount == 2 && future.entries == first.entries)
+        require(future.retention == .forever && future.versionCount == 1 && future.entries == first.entries)
         for policy in Retention.allCases where policy != .forever {
             let start = today - policy.rawValue + 1
             require(policy.includes(start, today: today) && !policy.includes(start - 1, today: today))
@@ -400,7 +508,7 @@ private actor ModelSpy {
         // Previewing/abandoning an option must not change any data. A new
         // expired record or a midnight rollover invalidates the confirmation.
         let change = RetentionChange(.week, in: future, today: today)
-        require(change.entries == 2 && change.versions == 2)
+        require(change.entries == 2 && change.versions == 1)
         rejects { try db.applyRetention(change, today: today + 1) }
         let boundary = try Entry.make(app: "QQ", title: "讨论", body: "评审时间待定。", source: .shortcut,
                                       date: InboxDay.start(today - 6))
@@ -409,9 +517,9 @@ private actor ModelSpy {
         try reopened.add(boundary); try reopened.add(outside)
         rejects { try db.applyRetention(change) }
         let still = try db.snapshot()
-        require(still.retention == .forever && still.entries.count == 4 && still.versionCount == 2)
+        require(still.retention == .forever && still.entries.count == 4 && still.versionCount == 1)
         let plan = RetentionChange(.week, in: still, today: today)
-        require(plan.entries == 3 && plan.versions == 2)
+        require(plan.entries == 3 && plan.versions == 1)
         try db.applyRetention(plan)
         let limited = try LocalVault(url: url, key: key).snapshot()
         require(limited.retention == .week && limited.entries == [boundary] && limited.history.isEmpty)
@@ -580,10 +688,10 @@ private actor ModelSpy {
         try db.store(answer, for: ReadingInput([originals[0], second])!, revision: "synthetic", now: date)
         db.releaseCache()
         let before = db.contentDecryptions, page = try db.overview()
-        require(page.versionCount == 44 && page.reports == 43 && db.contentDecryptions - before <= 41)
+        require(page.versionCount == 43 && page.reports == 43 && db.contentDecryptions - before <= 41)
         db.releaseCache()
         let cold = db.contentDecryptions, daily = try db.daily(today)
-        require(daily.counts[group] == 2 && daily.readings[group]?.basis.count == 2 && daily.readings.count == 43)
+        require(daily.readings[group]?.basis.count == 2 && daily.readings.count == 43)
         require(db.contentDecryptions - cold == 44 + 43)
         db.releaseCache()
         let direct = db.contentDecryptions
@@ -591,24 +699,24 @@ private actor ModelSpy {
         require(db.contentDecryptions - direct == 2)
         let list = try db.reports(after: nil), rest = try db.reports(after: list.last)
         require(list.count == 40 && rest.count == 3 && Set((list + rest).map(\.id)).count == 43)
-        require(list.first?.count == 2 && list.first?.id == group)
+        require(list.first?.count == 1 && list.first?.id == group)
         let detail = try db.detail(group)
-        require(detail.entries.count == 2 && detail.history[group]?.map(\.basis.count) == [2,1])
+        require(detail.entries.count == 2 && detail.history[group]?.map(\.basis.count) == [2])
         let previous = db.contentDecryptions
         _ = try db.detail(group)
         require(db.contentDecryptions == previous)
         try db.delete(second.id)
         let fallback = try db.detail(group)
-        require(fallback.entries == [originals[0]] && fallback.history[group]?.first?.basis == [originals[0].id])
+        require(fallback.entries == [originals[0]] && fallback.history[group]?.isEmpty == true)
         let summary = try db.overview()
-        require(summary.versionCount == 43 && summary.reports == 43)
+        require(summary.versionCount == 42 && summary.reports == 42)
         try db.delete(originals[0].id)
         require(try db.overview().reports == 42 && db.detail(group).entries.isEmpty)
         try db.clearReadings()
         let cleared = try db.overview()
         require(cleared.reports == 0 && cleared.versionCount == 0 && cleared.total == 42)
         require(try db.reports(after: nil).isEmpty && db.daily(today).readings.isEmpty)
-        print("PASS: history pages, tie-breaks, selected report cache, indexed source revocation and older-version fallback")
+        print("PASS: history pages, tie-breaks, selected report cache, indexed source revocation and no obsolete result resurrection")
     }
 
     static func migration(_ dir: URL) throws {
@@ -635,7 +743,7 @@ private actor ModelSpy {
         require(try sql("SELECT count(*) FROM sqlite_master WHERE name='entry_ix'") == 0)
         _ = try sql("DELETE FROM entry WHERE id='corrupt'")
         let db = try LocalVault(url: path, key: key)
-        require(try db.overview().groups.first?.first == item && sql("PRAGMA user_version") == 1)
+        require(try db.overview().groups.first?.first == item && sql("PRAGMA user_version") == 2)
         let second = try LocalVault(url: path, key: key)
         require(second.contentDecryptions == 0)
         _ = try db.overview()
@@ -682,11 +790,134 @@ private actor ModelSpy {
         print("PASS: destination validation and inspected outbound body; invalid citations, scores and links rejected")
     }
 
+    static func presets() throws {
+        let legacy: [(ModelPreset, String, String, String)] = [
+            (.deepSeek, "https://api.deepseek.com", "deepseek-chat", "deepseek-flash"),
+            (.openAI, "https://api.openai.com/v1", "gpt-4.1-mini", "gpt-6-luna"),
+            (.gemini, "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            (.qwen, "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus", "qwen3.8-flash")
+        ]
+        let secret = "fake-test-key", hint = "请突出沟通重点。"
+        func old(_ base: String, _ model: String, prompt: Bool = true) throws -> ModelCredential {
+            var choice = ["base":base,"model":model,"revision":"old"]
+            if prompt { choice["prompt"] = hint }
+            let data = try JSONSerialization.data(withJSONObject: ["secret": secret, "choice":choice] as [String: Any])
+            return try JSONDecoder().decode(ModelCredential.self, from: data)
+        }
+        func payload(_ request: URLRequest) throws -> [String: Any] {
+            require(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret)
+            require(!String(decoding: request.httpBody!, as: UTF8.self).contains(secret))
+            return try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+        }
+        require(ModelPreset.allCases.count == legacy.count)
+        for (p, base, oldID, model) in legacy {
+            let address = base + (p == .deepSeek ? "/v1" : "")
+            let upgraded = try old(address, oldID)
+            require(upgraded.choice.base == base && upgraded.choice.model == model && upgraded.choice.preset == p)
+            require(upgraded.choice.prompt == hint && upgraded.choice.revision != "old" && !upgraded.choice.thinking)
+            require(try old(address, oldID).choice == upgraded.choice)
+            let request = try upgraded.request(lines:["例子"])
+            require(request.url?.absoluteString == base + "/chat/completions")
+            require(try payload(request)["model"] as? String == model)
+            let manual = try ModelCredential(base: address, model: oldID, key: secret)
+            require(try JSONDecoder().decode(ModelCredential.self, from: JSONEncoder().encode(manual)).choice == manual.choice)
+            for enabled in [false, true] {
+                let config = try ModelCredential(base: base + "/chat/completions/", model: model, key: secret, prompt: hint, thinking: enabled)
+                let saved = try JSONDecoder().decode(ModelCredential.self, from: JSONEncoder().encode(config))
+                require(saved.choice == config.choice && saved.choice.thinking == enabled)
+                let req = try saved.request(lines: ["合成正文"]), body = try payload(req)
+                require(req.timeoutInterval == (enabled ? 120 : 50) && req.url == request.url)
+                require(body["model"] as? String == model && body["stream"] as? Bool == false)
+                require((body["response_format"] as? [String:String]) == ["type":"json_object"])
+                let messages = body["messages"] as! [[String:String]]
+                require(messages[0]["content"]!.contains("JSON") && messages[1]["content"]!.contains(hint))
+                let limit = (p == .openAI || p == .qwen) ? "max_completion_tokens" : "max_tokens"
+                require(body[limit] as? Int == (enabled ? 8192 : p == .gemini ? 2048 : 1200))
+                let control: String
+                switch p {
+                case .deepSeek:
+                    control = "thinking"
+                    require((body[control] as? [String:String]) == ["type": enabled ? "enabled" : "disabled"])
+                case .gemini, .openAI:
+                    control = "reasoning_effort"
+                    require(body[control] as? String == (enabled ? "medium" : p == .gemini ? "minimal" : "none"))
+                case .qwen:
+                    control = "enable_thinking"
+                    require(body[control] as? Bool == enabled)
+                }
+                require(Set(body.keys) == ["model", "messages", "stream", "response_format", control, limit])
+            }
+            for url in [base + "/proxy", "https://api.example.org/v1", "https://api.deepseek.com.example.org"] {
+                let untouched = try old(url,oldID).choice
+                require(untouched.model == oldID && untouched.base == url && untouched.revision == "old" && untouched.preset == nil)
+                let custom = try ModelCredential(base: url, model: model, key: secret, thinking: true)
+                require(!custom.choice.thinking)
+                require(try Set(payload(custom.request(lines: ["示例"])).keys) == ["model","messages","stream","max_tokens"])
+            }
+        }
+        let prior = try old("https://api.deepseek.com/v1", "deepseek-chat", prompt: false)
+        require(prior.choice.prompt == nil && prior.choice.preset == .deepSeek)
+        let alternate = try old("https://api.deepseek.com", "user-defined")
+        require(alternate.choice.model == "user-defined" && alternate.choice.preset == nil)
+        require(try ModelCredential(base: "https://api.deepseek.com/v1", model: "deepseek-flash", key: secret).choice.preset == .deepSeek)
+        let valid = #"{"summary":"确认时间。","evidence":"","emotions":[],"need":null,"thought":null}"#
+        func decode(_ reason: String, _ content: String, tools: Any = NSNull()) throws -> Reading {
+            let message: [String:Any] = ["content":content,"reasoning_content":valid,"tool_calls":tools,"function_call":NSNull()]
+            let choice: [String:Any] = ["message": message, "finish_reason": reason]
+            return try ModelReply.decode(JSONSerialization.data(withJSONObject:["choices":[choice]]), lines:["确认时间。"])
+        }
+        require(try decode("stop",valid).summary == "确认时间。")
+        rejects { _ = try decode("stop", "  ") }
+        rejects { _ = try decode("stop", valid, tools:[["type":"function"]]) }
+        do { _ = try decode("length",valid); fatalError() } catch LocalIssue.truncated {}
+        print("PASS: four official preset migrations and eight JSON/reasoning requests, custom isolation, final-only and truncated output")
+    }
+
+    static func thinkingDraft(_ dir: URL) async throws {
+        let keys = MemoryKey(), key = SymmetricKey(size: .bits256), preset = ModelPreset.deepSeek
+        let folder = try LocalVault.folder(dir.appendingPathComponent("thinking-drop", isDirectory: true))
+        let path = dir.appendingPathComponent("thinking.db"), prompt = "优先概括主题。"
+        let library = LocalLibrary(keys: keys, open: { try LocalVault(url: path, key: key) }, drop: { LocalDrop(folder: folder) }) { config, lines in
+            let request = try config.request(lines:lines)
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String:Any]
+            require(config.choice.preset == .deepSeek && config.choice.thinking && config.choice.prompt == prompt)
+            require((body["thinking"] as? [String:String])?["type"] == "enabled")
+            require(request.value(forHTTPHeaderField: "Authorization") == "Bearer fake-deepseek-key")
+            if lines.count == 2 { require(!lines.joined().contains("合成私信")) }
+            else { require(lines == ["合成私信请确认评审时间。"]) }
+            return ModelOutput(reading:answer,tokens:321)
+        }
+        let first = try await library.draft(base: preset.base, model: preset.model, key:"fake-deepseek-key",prompt:prompt)
+        try await library.setCredential(first)
+        require(!first.choice.thinking)
+        let before = keys.read()
+        let changed = try await library.draft(base: preset.base, model: preset.model, key:"",prompt:prompt,thinking:true)
+        require(changed.choice.revision != first.choice.revision)
+        let item = try Entry.make(app:"微信",title:"演示组",body:"合成私信请确认评审时间。",source:.shortcut)
+        try await library.add(item)
+        try await library.testConnection(changed)
+        require(keys.read() == before)
+        require(try await library.refresh(importFiles:false).choice == first.choice)
+        try await library.setCredential(changed)
+        let loaded = try await library.refresh(importFiles:false).choice!
+        require(loaded == changed.choice && loaded.thinking)
+        let input = ReadingInput([item])!
+        do { try await library.interpret(input,revision:first.choice.revision); fatalError() } catch LocalIssue.stale {}
+        try await library.interpret(input,revision:loaded.revision)
+        require(try await library.detail(item.reportID).readings[item.reportID]?.model == preset.model)
+        let off = try await library.draft(base:preset.base,model:preset.model,key:"",prompt:prompt,thinking:false)
+        try await library.setCredential(off)
+        require(try await library.refresh(importFiles:false).choice?.thinking == false)
+        let usage = try await library.usage()
+        require(usage.attempts == 2 && usage.probes == 1 && usage.tokens == 642)
+        print("PASS: draft-only thinking probe, Keychain stub restore, same-key toggle, old batch rejected, saved reporting mode and usage")
+    }
+
     static func inference(_ dir: URL) async throws {
         let keys = MemoryKey(), spy = ModelSpy(), key = SymmetricKey(size: .bits256)
         let folder = try LocalVault.folder(dir.appendingPathComponent("incoming", isDirectory: true))
         let library = LocalLibrary(keys: keys, open: { try LocalVault(url: dir.appendingPathComponent("ai.db"), key: key) },
-                                   drop: { LocalDrop(folder: folder) }, call: { _, lines in try await spy.call(lines) })
+                                   drop: { LocalDrop(folder: folder) }, call: { _, lines in ModelOutput(reading: try await spy.call(lines), tokens: 80) })
         let credential = try ModelCredential(base: "https://api.example.org/v1", model: "mock", key: "synthetic-key")
         let rev = credential.choice.revision
         func make(_ text: String) throws -> Entry { try Entry.make(app: "微信", title: "同事", body: text, source: .manual) }
@@ -718,7 +949,7 @@ private actor ModelSpy {
         await spy.finish(); try await refresh.value
         let latest = try await snapshot(), final = ReadingInput(latest.entries)!
         require(latest.readings[input.group]?.remaining(in: final) == 1)
-        require(latest.versionCount == 2 && latest.history[input.group]?.last == old)
+        require(latest.versionCount == 1 && latest.history[input.group]?.last != old)
         require(latest.history[input.group]?.first?.model == "mock")
         let cancelled = Task { try await library.interpret(final, revision: rev) }
         await spy.waitForRequest(); await library.cancel(); await spy.finish()
@@ -738,5 +969,200 @@ private actor ModelSpy {
         let wiped = try await snapshot()
         require(wiped.entries.isEmpty && wiped.readings.isEmpty && wiped.history.isEmpty)
         print("PASS: no implicit AI calls, failed updates preserve old reading, arrivals during refresh, late answer after key removal and erase")
+    }
+}
+
+private actor BatchSpy {
+    var calls: [[String]] = []
+    var blocked: CheckedContinuation<Void, Never>?
+    var blockNext = true
+    func call(_ lines: [String]) async throws -> ModelOutput {
+        calls.append(lines)
+        if blockNext {
+            blockNext = false
+            await withCheckedContinuation { blocked = $0 }
+        }
+        if calls.count == 2 { throw LocalIssue.network }
+        return ModelOutput(reading: answer, tokens: 17)
+    }
+    func unblock() { blocked?.resume(); blocked = nil }
+    func hold() { blockNext = true }
+}
+
+extension Test {
+    @MainActor static func pageDeltas(_ dir: URL) throws {
+        let path = dir.appendingPathComponent("delta.db"), key = SymmetricKey(size: .bits256)
+        let db = try LocalVault(url: path, key: key), writer = try LocalVault(url: path, key: key)
+        let today = InboxDay.number(), time = InboxDay.start(today).addingTimeInterval(600)
+        let history = try (1...320).map { i in
+            try Entry.make(app: "微信", title: i < 250 ? "分页会话" : "搜索样例\(i)", body: "确认评审时间 Alpha。",
+                           source: .archive, date: time.addingTimeInterval(-86400 - Double(i)), id: "v1-delta-\(i)")
+        }
+        _ = try db.importArchive(history, digest: "synthetic")
+        let pin = history[0]
+        let first = try db.overview()
+        let keyA = InboxCache.ThreadKey(thread: pin.thread, after: Position(history[59]))
+        let older = try db.pages.thread(keyA) { try db.messages(thread: pin.thread, after: keyA.after) }
+        require(older.count == 60 && older.first == history[60])
+        _ = try db.pages.day(today - 1) { try db.daily(today - 1) }
+        _ = try db.pages.day(today) { try db.daily(today) }
+        try db.setWatch(pin.thread, enabled: true)
+        let marked = try db.overview()
+        require(marked.revision == first.revision && marked.watched.map(\.id) == [pin.thread])
+        let otherApp = try Entry.make(app: "QQ", title: pin.sender, body: "今天收到的新消息。", source: .shortcut, date: time)
+        let n = db.contentDecryptions
+        try writer.add(otherApp)
+        let second = try db.overview()
+        require(second.scope.reset == first.scope.reset && second.scope.day(today) != first.scope.day(today))
+        require(second.scope.day(today-1) == first.scope.day(today-1) && second.scope.thread(pin.thread) == first.scope.thread(pin.thread))
+        require(second.scope.thread(otherApp.thread) != first.scope.thread(otherApp.thread))
+        require(second.watched.map(\.first) == [pin] && db.contentDecryptions == n+1)
+        require(db.pages.day(today - 1) { fatalError() }.entries == history)
+        require(db.pages.day(today) { fatalError() }.entries == [otherApp])
+        let result = Matches(epoch: first.scope.reset, watermark: first.watermark)
+        let start = try db.search("alpha", after: nil, through: result.watermark)
+        result.include(start.hits)
+        require(start.hits.count == 256 && start.next != nil)
+        let late = try Entry.make(app: "微信", title: pin.sender, body: "确认评审时间 Alpha。", source: .file, date: time.addingTimeInterval(-86400))
+        try writer.add(late)
+        let third = try db.overview()
+        require(third.scope.day(today) == second.scope.day(today) && third.scope.day(today-1) != first.scope.day(today-1))
+        require(third.watched.first?.first == late && third.watched.first?.count == 250)
+        require(db.pages.thread(keyA) { fatalError() } == older)
+        let end = try db.search("alpha", after: start.next, through: result.watermark)
+        require(end.next == nil && end.hits.count == 64)
+        result.include(end.hits)
+        let baseline = db.contentDecryptions
+        let unseen = try db.arrivals(after: first.watermark, through: third.watermark)
+        require(unseen == [otherApp,late] && db.contentDecryptions - baseline <= 2)
+        result.merge(unseen.filter { $0.contains("alpha") })
+        require(result.visible.first?.first == late && result.visible.first?.count == 250 && result.total == 72)
+        let offscreen = history.last!
+        let toFront = try Entry.make(app: offscreen.app, title: offscreen.sender, body: "Alpha 需要尽快处理。", source: .shortcut, date: time)
+        result.merge([toFront]); require(result.visible.first?.first == toFront && result.visible.first?.count == 2)
+        result.merge([]); require(result.visible.count == 40)
+        let input = ReadingInput([late])!
+        try db.store(answer, for: input, revision: "first")
+        let report = try db.overview()
+        require(report.revision == third.revision && report.scope.day(today) == third.scope.day(today))
+        require(report.scope.day(today-1) != third.scope.day(today-1) && report.scope.contentDay(today-1) == third.scope.contentDay(today-1))
+        require(db.pages.day(today-1) { fatalError() }.readings[input.group]?.revision == "first")
+        try db.store(answer, for: input, revision: "second")
+        let stored = try db.overview()
+        require(stored.revision == third.revision && stored.reports == 1 && stored.versionCount == 1)
+        require(db.pages.day(today-1) { fatalError() }.readings[input.group]?.revision == "second")
+        try db.delete(late.id)
+        let reset = try db.overview()
+        require(reset.scope.reset != stored.scope.reset && reset.reports == 0)
+        let reopened = try LocalVault(url: path, key: key)
+        require(try reopened.overview().watched.map(\.first) == [pin])
+        try reopened.setWatch(pin.thread, enabled: false)
+        try reopened.setWatch(otherApp.thread, enabled: true)
+        try reopened.delete(otherApp.id)
+        require(try reopened.overview().watched.isEmpty)
+        require(try Data(contentsOf: path).range(of: Data(pin.sender.utf8)) == nil)
+        print("PASS: cross-connection delta, 1 arrival = 1 decode, independent dates, pinned threads, anchored pages, mid-search watermark, backdating, replacement and reset")
+    }
+
+    static func collapseVersions(_ dir: URL) throws {
+        let path = dir.appendingPathComponent("old-readings.db"), key = SymmetricKey(size: .bits256)
+        let row = try Entry.make(app: "微信", title: "迁移分组", body: "确认评审时间。", source: .shortcut)
+        let input = ReadingInput([row])!
+        // Shape of the previous release, with two encrypted commits in the same second.
+        do {
+            let db = try LocalVault(url: path, key: key)
+            try db.add(row)
+            for sql in ["DROP INDEX one_reading", "DROP TRIGGER stop_watching", "DROP TABLE watched", "DROP TABLE retry", "DROP TABLE usage_log", "PRAGMA user_version=1"] {
+                try db.execute(sql)
+            }
+            for i in 1...2 {
+                let saved = SavedReading(group: input.group, day: input.day, basis: input.basis, included: 1,
+                                         shortened: false, created: row.date, result: answer, revision: "v\(i)", versionID: UUID())
+                let id = db.readingKey(saved)
+                let data = try AES.GCM.seal(JSONEncoder().encode(saved), using: key, authenticating: Data(("reading:" + id).utf8)).combined!
+                try db.execute("INSERT INTO reading(id,day,data) VALUES(?,?,?)", [.text(id),.integer(row.day),.blob(data)])
+                try db.index(saved, id: id)
+            }
+            require(try db.snapshot().versionCount == 2)
+        }
+        let next = try LocalVault(url: path, key: key)
+        let snap = try next.snapshot()
+        require(snap.versionCount == 1 && snap.entries == [row] && snap.readings[input.group]?.revision == "v2")
+        try next.execute("CREATE TRIGGER fail_write BEFORE INSERT ON reading BEGIN SELECT RAISE(ABORT,'test'); END")
+        rejects { try next.store(answer, for: input, revision: "rollback") }
+        require(try next.snapshot().readings == snap.readings)
+        try next.execute("DROP TRIGGER fail_write")
+        try next.store(answer, for: input, revision: "regenerated")
+        require(try next.snapshot().versionCount == 1 && next.snapshot().readings[input.group]?.revision == "regenerated")
+        try next.delete(row.id); require(try next.snapshot().readings.isEmpty)
+        try next.execute("PRAGMA foreign_key_check") { _ in fatalError() }
+        print("PASS: upgrade from schema 1 with tied commits, preserve newest, forced SQL rollback, same-input overwrite, no orphaned basis")
+    }
+
+    @MainActor static func batches(_ dir: URL) async throws {
+        let keys = MemoryKey(), spy = BatchSpy(), key = SymmetricKey(size: .bits256)
+        let folder = try LocalVault.folder(dir.appendingPathComponent("batch-drop", isDirectory: true))
+        let library = LocalLibrary(keys: keys, open: { try LocalVault(url: dir.appendingPathComponent("batch.db"), key: key) },
+                                   drop: { LocalDrop(folder: folder) }, call: { _, lines in try await spy.call(lines) })
+        let base = "https://api.example.org/v1", hint = "请先概括需要回复的事情。"
+        let credential = try ModelCredential(base: base, model: "mock", key: "fake-demo-key", prompt: hint)
+        try await library.setCredential(credential)
+        let draft = try await library.draft(base: base, model: "mock2", key: "", prompt: hint)
+        require(draft.choice.prompt == hint && draft.choice.revision != credential.choice.revision)
+        require(String(decoding: try draft.request(lines: ["测试"]).httpBody!, as: UTF8.self).contains(hint))
+        rejects { _ = try draft.edited(base: "https://different.example.org/v1", model: "same", prompt: hint) }
+        rejects { _ = try draft.edited(base: base, model: "test", prompt: String(repeating: "字", count: 2001)) }
+        require(ModelOutput.tokens(Data(#"{"usage":{"total_tokens":42}}"#.utf8)) == 42)
+        let today = InboxDay.number(), date = InboxDay.start(today)
+        let entries = try (1...3).map { i in
+            try Entry.make(app: "微信", title: "会话\(i)", body: "讨论\(i)评审时间。", source: .shortcut, date: date.addingTimeInterval(Double(i)))
+        }
+        for e in entries { try await library.add(e) }
+        try await library.add(Entry.make(app: "微信", title: "禁止", body: "验证码 123456", source: .shortcut, date: date))
+        try await library.add(Entry.make(app: "微信", title: "昨天", body: "确认评审时间。", source: .shortcut, date: date.addingTimeInterval(-1)))
+        try await library.setWatch(entries[0].thread, enabled: true)
+        let rev = credential.choice.revision
+        func run(_ mode: BatchMode, _ runner: BatchRunner) { runner.start(day: today, mode: mode, revision: rev) }
+        func until(_ condition: () async -> Bool) async throws {
+            for _ in 0..<3000 { if await condition() { return }; try await Task.sleep(for: .milliseconds(2)) }
+            fatalError("queue wait timed out")
+        }
+        let runner = BatchRunner(library: library, changed: { _ in }, saved: { _ = try? await library.refresh(importFiles: false) })
+        require(try await library.plan(today, mode: .missing, revision: rev).count == 3)
+        require(await spy.calls.isEmpty)
+        run(.all, runner)
+        try await until { await spy.blocked != nil }
+        runner.pause(); await spy.unblock()
+        try await until { runner.status.current == nil && runner.status.successes == 1 }
+        require(await spy.calls == [[entries[0].body]])
+        runner.resume(); try await until { !runner.status.running }
+        let failures = runner.status.failed(on: today)
+        require(failures == [entries[2].reportID] && runner.status.successes == 2 && runner.status.errors == 1)
+        await library.releaseCache()
+        require(try await library.daily(today).failed == failures)
+        require(try await library.plan(today, mode: .missing, revision: rev).map(\.group) == Array(failures))
+        require(try await library.plan(today, mode: .updated, revision: rev).isEmpty)
+        run(.selected(failures), runner); try await until { !runner.status.running }
+        require(runner.status.failures.isEmpty && runner.status.successes == 1)
+        let old = try await library.daily(today).readings
+        require(old.count == 3)
+        require(try await library.daily(today).failed.isEmpty)
+        run(.selected([entries[0].reportID]), runner); try await until { !runner.status.running }
+        let current = try await library.daily(today).readings
+        require(current.count == 3 && current[entries[0].reportID] != old[entries[0].reportID] && current[entries[1].reportID] == old[entries[1].reportID])
+        try await library.add(Entry.make(app: "微信", title: entries[1].title, body: "请再确认评审时间。", source: .file, date: date))
+        require(try await library.plan(today, mode: .updated, revision: rev).map(\.group) == [entries[1].reportID])
+        await spy.hold(); run(.updated, runner); try await until { await spy.blocked != nil }
+        runner.stop(); await spy.unblock(); try await Task.sleep(for: .milliseconds(25))
+        require(try await library.daily(today).readings == current)
+        try await library.testConnection(draft)
+        require(await spy.calls.last == ["明天请确认评审时间。", "周末一起去公园吗？"])
+        require(try await library.daily(today).readings == current)
+        require(try await library.refresh(importFiles: false).choice == credential.choice)
+        let stats = try await library.usage()
+        require(stats.attempts == 7 && stats.successes == 5 && stats.probes == 1 && stats.tokens == 85 && stats.metered == 5)
+        try await library.clear(true)
+        require(try await library.usage().attempts == 0)
+        print("PASS: opt-in batch modes, watch order, pause/resume, isolated error, single retry/regenerate, cancel late reply, prompt, fixed probe, metered usage and wipe")
     }
 }

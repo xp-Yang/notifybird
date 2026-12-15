@@ -28,15 +28,22 @@ private struct SourceBadge: View {
 
 struct LocalBrief: View {
     @EnvironmentObject private var store: LocalStore
-    @State private var day = 0
+    @State private var selectedDate: Int?
+    private var day: Int {
+        get { max(0, store.today - (selectedDate ?? store.today)) }
+        nonmutating set { selectedDate = newValue <= 0 ? nil : store.today - newValue }
+    }
     @State private var filter: String?
     @State private var showingControls = false
     @State private var pickingDate = false
     @State private var loaded: PageRequest?
     @State private var snapshot = DailyPage()
+    @State private var grouped: [Channel] = []
+    @State private var epoch: UUID?
+    @State private var contentClock: UUID?
     private var request: PageRequest? {
-        guard store.tab == 1, store.ready else { return nil }
-        return PageRequest(revision: store.data.revision, key: String(date))
+        guard store.ready else { return nil }
+        return PageRequest(revision: store.data.scope.day(date), key: String(date))
     }
     private var earliest: Int {
         min(store.today, store.data.retention.cutoff(today: store.today) ?? store.data.earliest ?? store.today)
@@ -54,13 +61,16 @@ struct LocalBrief: View {
     }
     var body: some View {
         let ticket = request
-        let current = ticket != nil && loaded == ticket
+        let current = ticket != nil && loaded?.key == ticket?.key && epoch == store.data.scope.reset
         let items = current ? snapshot.entries : []
-        let apps = channels(items)
+        let apps = current ? grouped : []
         NavigationStack {
             List {
                 Section { calendar }
                     .listRowBackground(Color.clear).listRowInsets(EdgeInsets(top:0,leading:0,bottom:0,trailing:0))
+                if store.model != nil && (store.batch.running || !items.isEmpty) {
+                    BatchControls(day: date, available: !items.isEmpty && ticket == loaded, retry: current ? snapshot.failed : [])
+                }
                 if !current { ProgressView() }
                 else if items.isEmpty {
                     ContentUnavailableView("这天没有通知",systemImage:"bubble.left.and.text.bubble.right",
@@ -72,7 +82,7 @@ struct LocalBrief: View {
                         if filter == nil || filter == channel.app {
                             ForEach(channel.people) { group in
                                 DailyGroup(group: group, saved: snapshot.readings[group.first.reportID],
-                                           versionCount: snapshot.counts[group.first.reportID] ?? 0).id(group.first.reportID)
+                                           failed: snapshot.failed.contains(group.first.reportID)).id(group.first.reportID)
                             }
                         }
                     }
@@ -113,12 +123,16 @@ struct LocalBrief: View {
             .onChange(of: apps.map(\.app)) { _, names in
                 if current, let filter, !names.contains(filter) { self.filter = nil }
             }
-            .task(id: ticket) {
-                guard let ticket else { snapshot = DailyPage(); loaded = nil; return }
+            .task(id: store.tab == 1 ? ticket : nil) {
+                guard store.tab == 1, let ticket else { return }
                 guard ticket != loaded else { return }
                 do {
+                    let scope = store.data.scope
+                    let content = scope.contentDay(date)
                     let result = try await store.library.daily(date)
                     guard !Task.isCancelled, request == ticket else { return }
+                    if contentClock != content || loaded?.key != ticket.key { grouped = channels(result.entries) }
+                    epoch = scope.reset; contentClock = content
                     snapshot = result; loaded = ticket
                 } catch { store.issue = LocalStore.message(error) }
             }
@@ -170,17 +184,12 @@ struct LocalBrief: View {
             if let filter { Button("已筛选\(filter) · 显示全部应用") { self.filter = nil }.font(.footnote) }
             if store.model == nil {
                 Button { showingControls = true } label: {
-                    Label("开启每日 AI 解读",systemImage:"sparkles").font(.subheadline.weight(.medium))
+                    Label("配置 AI 解读",systemImage:"sparkles").font(.subheadline.weight(.medium))
                 }
             } else {
                 HStack(spacing:8) {
-                    if store.analyzing != nil { ProgressView().controlSize(.small) }
-                    else { Image(systemName:"sparkles").foregroundStyle(.tint) }
-                    Text(complete > 0 ? "已解读 \(complete) 位" : "仅显示消息原文").foregroundStyle(.secondary)
-                    Spacer()
-                    if store.data.versionCount > 0 {
-                        NavigationLink("解读历史") { ReadingHistory() }.foregroundStyle(.tint)
-                    }
+                    Image(systemName:"sparkles").foregroundStyle(.tint)
+                    Text(complete > 0 ? "已解读 \(complete) 组" : "仅显示消息原文").foregroundStyle(.secondary)
                 }.font(.subheadline)
             }
         } footer: {
@@ -200,22 +209,25 @@ private struct ReportControls: View {
             Form {
                 Section {
                     LabeledContent("模型", value: store.model?.model ?? "未配置")
-                    if let model = store.model { LabeledContent("发送至", value: model.endpoint) }
+                    if let model = store.model {
+                        if let preset = model.preset {
+                            LabeledContent(preset == .gemini ? "思考强度" : "深度思考", value: preset.modeLabel(thinking: model.thinking))
+                        }
+                        LabeledContent("发送至", value: model.endpoint)
+                    }
                     NavigationLink { ModelEditor() } label: { Label("AI 模型配置",systemImage:"sparkles") }
                 } footer: {
-                    Text("仅当你选中发送者、预览并确认后才会发送一次。新消息不会自动触发解读。")
+                    Text("仅主动选择批量解读、重新生成或重试时才会发送。不会因新消息自动调用模型。")
                 }
                 Section {
                     NavigationLink { SourceSettingsView() } label: { Label("通知来源",systemImage:"square.stack.3d.up") }
-                    if store.data.versionCount > 0 {
-                        NavigationLink { ReadingHistory() } label: { Label("解读历史",systemImage:"clock.arrow.circlepath") }
-                    }
+                    NavigationLink { UsageView() } label: { Label("AI 调用统计", systemImage:"chart.bar") }
                 } footer: {
                     Text("支持 QQ、微信和抖音。每人每天最多取 48 条正文片段，超出时按时间均匀抽取。不另附应用名、标题或发送者字段。正文仍可能含私人信息。")
                 }
                 Section {
                     Text("模型给出的百分比是对措辞和意图的估计，不是心理测量。依据不足时只展示摘要。")
-                    Text("解读按发送者调用模型，更新或重试可能产生额外费用。成功后另存一版，关闭模型不删除已有解读。")
+                    Text("每个会话每天只保留一份解读。成功后覆盖，失败保留原结果；重试可能产生额外费用。")
                 }.font(.footnote).foregroundStyle(.secondary)
             }
             .navigationTitle("日报设置").navigationBarTitleDisplayMode(.inline)
@@ -228,22 +240,17 @@ private struct DailyGroup: View {
     @EnvironmentObject private var store: LocalStore
     let group: Conversation
     let saved: SavedReading?
-    let versionCount: Int
-    @State private var preview: Preview?
-    struct Preview: Identifiable {
-        let id = UUID()
-        let input: ReadingInput
-        let model: ModelChoice
-    }
+    let failed: Bool
+    @State private var remaining: Int?
     private var key: String { group.first.reportID }
-    private var busy: Bool { store.analyzing == key }
+    private var busy: Bool { store.batch.current == key }
     var body: some View {
         let first = group.first
-        let input = store.model != nil || saved != nil ? ReadingInput(group.entries) : nil
-        let remaining = input.flatMap { saved?.remaining(in: $0) }
+        let problem = store.batch.failures[key] ?? (failed ? "上次解读未成功。" : nil)
         Section {
             VStack(alignment:.leading,spacing:13) {
                 HStack(alignment:.firstTextBaseline,spacing:9) {
+                    if store.watches(group.id) { Image(systemName: "star.fill").foregroundStyle(.orange).accessibilityLabel("特别关注") }
                     SourceBadge(app: first.app)
                     Text(verbatim: first.sender).font(.headline).textSelection(.enabled)
                     Spacer(minLength:1)
@@ -268,33 +275,24 @@ private struct DailyGroup: View {
                         }
                     }
                 }
-                if store.failure?.group == key, let failure = store.failure {
-                    Text(failure.message + (saved == nil ? "" : " 已保留上次解读。"))
+                if let failure = problem, !busy {
+                    Text(failure + (saved == nil ? "" : " 已保留上次解读。"))
                         .font(.footnote).foregroundStyle(.orange)
                 }
-                if let model = store.model, ["QQ", "微信", "抖音"].contains(first.app) {
+                if store.model != nil {
                     if busy {
-                        HStack {
-                            ProgressView(); Text(saved == nil ? "正在解读…" : "正在生成新版，以上是上次解读").font(.footnote)
-                            Spacer(); Button("取消") { store.cancel() }.buttonStyle(.borderless)
-                        }
-                    } else if let input, saved == nil || (remaining ?? 0) > 0 {
-                        Button { preview = Preview(input: input, model: model) } label: {
-                            Label(saved == nil ? "预览并解读" : "预览并生成新版", systemImage: "sparkles")
-                        }.buttonStyle(.borderless).font(.subheadline.weight(.medium)).disabled(store.analyzing != nil)
-                    } else if input == nil {
-                        Text("仅整理原文 · 无符合条件的聊天片段").font(.caption).foregroundStyle(.secondary)
+                        HStack { ProgressView().controlSize(.small); Text("正在解读…").font(.footnote) }
+                    } else if saved != nil || problem != nil {
+                        Button { store.start(.selected([key]), day: first.day) } label: {
+                            Label(problem == nil ? "重新生成解读" : "重试此会话", systemImage: "arrow.clockwise")
+                        }.buttonStyle(.borderless).font(.subheadline.weight(.medium))
+                            .disabled(store.batch.running || store.testing)
                     }
                 }
             }.padding(.vertical,7).listRowSeparator(.hidden,edges:.top)
-            if versionCount > 0 {
-                NavigationLink { ReadingTimeline(key: key) } label: {
-                    HStack {
-                        Label("解读历史", systemImage: "clock.arrow.circlepath").foregroundStyle(.tint)
-                        Spacer()
-                        Text("\(versionCount) 版").foregroundStyle(.secondary).monospacedDigit()
-                    }.font(.subheadline)
-                }
+            .task(id: PageRequest(revision: store.data.scope.group(key), key: (saved?.id ?? "") + "-\(group.entries.count)")) {
+                guard let saved else { remaining = nil; return }
+                remaining = ReadingInput(group.entries).flatMap { saved.remaining(in: $0) }
             }
             NavigationLink {
                 DayMessages(key: key)
@@ -304,8 +302,6 @@ private struct DailyGroup: View {
                     Text("最近 " + InboxDay.format(first.date, "HH:mm")).monospacedDigit().foregroundStyle(.secondary)
                 }.font(.footnote)
             }
-        }.sheet(item: $preview) { value in
-            SendPreview(input: value.input, model: value.model).privateWhenInactive()
         }
     }
 }
@@ -360,7 +356,7 @@ private struct DayMessages: View {
     let key: String
     @State private var offset = 0
     var body: some View {
-        OnDemand(key, read: { try await $0.detail(key, includeVersions: false) }) { snapshot in
+        OnDemand(key, revision: store.data.scope.group(key), read: { try await $0.detail(key, includeVersions: false) }) { snapshot in
             let items = snapshot.entries.reversed()
             let start = min(offset, max(0, (items.count - 1) / 40 * 40))
             List {
@@ -387,197 +383,6 @@ private struct DayMessages: View {
             }
             .navigationTitle(items.first?.sender ?? "当天消息").navigationBarTitleDisplayMode(.inline)
             .refreshable { await store.load() }
-        }
-    }
-}
-
-private struct SendPreview: View {
-    @EnvironmentObject private var store: LocalStore
-    @Environment(\.dismiss) private var dismiss
-    let input: ReadingInput
-    let model: ModelChoice
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    LabeledContent("发送至", value: model.endpoint)
-                    LabeledContent("模型", value: model.model)
-                } footer: {
-                    Text("只发送下方正文片段和固定解读要求，不另附应用名或发送者。片段本身可能含个人信息，服务商可能保存并计费。")
-                }
-                Section {
-                    ForEach(input.lines.indices, id: \.self) { i in Text(verbatim: input.lines[i]).textSelection(.enabled) }
-                } header: { Text("\(input.app) · \(input.sender) · \(input.lines.count) 条" + (input.shortened ? "（有节选）" : "")) }
-                Section {
-                    Button("确认发送并解读一次") { store.send(input, to: model); dismiss() }
-                        .disabled(store.analyzing != nil || store.model != model)
-                } footer: { Text("取消不会联网。验证成功后另存一版，过去的解读仍可查看。") }
-            }.navigationTitle("核对发送内容").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-        }
-    }
-}
-
-// Only report identifiers cross navigation boundaries. On every redraw the
-// selected version is resolved again, so revoked material cannot linger here.
-struct ReadingHistory: View {
-    @EnvironmentObject private var store: LocalStore
-    @State private var rows: [ReportPreview] = []
-    @State private var loaded: UUID?
-    @State private var busy = false
-    private func load(_ revision: UUID, after: ReportPreview? = nil) async {
-        busy = true
-        defer { if revision == store.data.revision { busy = false } }
-        do {
-            let page = try await store.library.reports(after: after)
-            guard !Task.isCancelled, revision == store.data.revision else { return }
-            if after == nil { rows = page } else { rows.append(contentsOf: page) }
-            loaded = revision
-        } catch { store.issue = LocalStore.message(error) }
-    }
-    var body: some View {
-        let revision = store.data.revision
-        List {
-            if loaded != revision { ProgressView() }
-            else if rows.isEmpty {
-                ContentUnavailableView("暂无解读", systemImage: "clock.arrow.circlepath")
-            } else {
-                Section {
-                    ForEach(rows) { row in
-                        let report = row.report
-                        let first = row.first
-                        NavigationLink { ReadingTimeline(key: report.group) } label: {
-                            VStack(alignment: .leading, spacing: 7) {
-                                HStack {
-                                    SourceBadge(app: first.app)
-                                    Text(verbatim: first.sender).font(.headline).lineLimit(1)
-                                    Spacer()
-                                    Text("\(row.count) 版")
-                                        .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                                Text(verbatim: report.result.summary).font(.subheadline).lineLimit(2)
-                                Text(InboxDay.format(InboxDay.start(report.day), "yyyy年M月d日") + " 的消息 · 最近解读 " + InboxDay.format(report.created, "M月d日 HH:mm"))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }.padding(.vertical, 4)
-                        }
-                    }
-                    if rows.count < store.data.reports, let last = rows.last {
-                        Button("加载更多解读") { Task { await load(revision, after: last) } }.disabled(busy)
-                    }
-                } header: { Text("\(store.data.reports) 组 · 共 \(store.data.versionCount) 版") }
-                  footer: { Text("按消息日期与分组保存。查看历史不会联网，移除模型配置后也能阅读。") }
-            }
-        }.navigationTitle("解读历史")
-        .task(id: revision) { if loaded != revision { await load(revision) } }
-    }
-}
-
-private struct ReadingTimeline: View {
-    @EnvironmentObject private var store: LocalStore
-    let key: String
-    @State private var selection: String?
-
-    var body: some View {
-        OnDemand(key, read: { try await $0.detail(key) }) { snapshot in
-            let versions = snapshot.history[key] ?? []
-            let entries = snapshot.entries
-            let input = ReadingInput(entries)
-            let selected = versions.firstIndex { $0.id == selection } ?? 0
-            List {
-                if let first = entries.first, !versions.isEmpty {
-                    let reading = versions[selected]
-                    Section {
-                        HStack {
-                            SourceBadge(app: first.app)
-                            Text(verbatim: first.sender).font(.headline)
-                            Spacer()
-                            Text(InboxDay.format(InboxDay.start(first.day), "yyyy年M月d日")).foregroundStyle(.secondary)
-                        }
-                        HStack {
-                            Button { selection = versions[selected + 1].id } label: {
-                                Label("上一版", systemImage: "chevron.left")
-                            }.disabled(selected + 1 == versions.count)
-                            Spacer()
-                            Text("第 \(versions.count - selected) / \(versions.count) 版").font(.subheadline.monospacedDigit().weight(.semibold))
-                            Spacer()
-                            Button { selection = versions[selected - 1].id } label: {
-                                HStack(spacing: 4) { Text("下一版"); Image(systemName: "chevron.right") }
-                            }.disabled(selected == 0)
-                        }.buttonStyle(.borderless)
-                        VStack(alignment: .leading, spacing: 12) {
-                            ReadingBody(saved: reading)
-                        }.padding(.vertical, 5)
-                        if let count = input.flatMap({ reading.remaining(in: $0) }), count > 0 {
-                            Label("本版之后新增 \(count) 条可解读消息", systemImage: "text.bubble")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }
-                    Section {
-                        LabeledContent("生成时间", value: InboxDay.format(reading.created, "yyyy年M月d日 HH:mm:ss"))
-                        if let model = reading.model { LabeledContent("模型", value: model) }
-                        LabeledContent("可解读范围", value: "\(reading.basis.count) 条")
-                        LabeledContent("实际发送", value: "\(reading.included) 条" + (reading.shortened ? "（有节选）" : ""))
-                        if selected + 1 < versions.count {
-                            let delta = reading.basis.count - versions[selected + 1].basis.count
-                            LabeledContent("比上一版新增", value: "\(delta) 条")
-                        }
-                        NavigationLink { ReadingSources(key: key, version: reading.id) } label: {
-                            Text("查看本版范围内的原文")
-                        }
-                    } header: { Text("本版依据") }
-                      footer: { Text("数量按符合筛选规则的消息计算。这里只查看本机记录，不会发起新的解读。") }
-                    if versions.count > 1 {
-                        Section("切换版本") {
-                            ForEach(Array(versions.enumerated()), id: \.element.id) { index, item in
-                                Button {
-                                    selection = item.id
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: index == selected ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(index == selected ? Color.accentColor : Color.secondary)
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Text("第 \(versions.count - index) 版" + (index == 0 ? " · 最新" : "") + " · " + InboxDay.format(item.created, "yyyy年M月d日 HH:mm:ss"))
-                                                .font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                                            Text(verbatim: item.result.summary).lineLimit(2).font(.footnote).foregroundStyle(.secondary)
-                                        }
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }
-                } else {
-                    ContentUnavailableView("解读已移除", systemImage: "clock.arrow.circlepath", description: Text("来源可能已删除或过期。"))
-                }
-            }.navigationTitle("解读历史").navigationBarTitleDisplayMode(.inline)
-            .onAppear { if selection == nil { selection = versions.first?.id } }
-        }
-    }
-}
-
-private struct ReadingSources: View {
-    @EnvironmentObject private var store: LocalStore
-    let key, version: String
-    var body: some View {
-        OnDemand(key, read: { try await $0.detail(key) }) { snapshot in
-            List {
-                if let saved = snapshot.history[key]?.first(where: { $0.id == version }) {
-                    let ids = Set(saved.basis)
-                    let rows = snapshot.entries.filter { ids.contains($0.id) }
-                    Section {
-                        ForEach(rows) { row in
-                            NavigationLink { EntryDetail(id: row.id) } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(InboxDay.format(row.date, "HH:mm:ss")).font(.caption).foregroundStyle(.secondary)
-                                    Text(verbatim: row.body).lineLimit(3)
-                                }
-                            }
-                        }
-                    } header: { Text("共 \(rows.count) 条 · 实际发送 \(saved.included) 条") }
-                      footer: { Text("这里显示本版生成时符合条件的原文。实际提交的片段可能经过抽样或截短。") }
-                } else {
-                    ContentUnavailableView("该版本已移除", systemImage: "doc")
-                }
-            }.navigationTitle("本版消息").navigationBarTitleDisplayMode(.inline)
         }
     }
 }

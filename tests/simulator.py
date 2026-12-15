@@ -151,6 +151,30 @@ def exercise(device, app):
     stop()
     print('PASS: no automatic expiry on a new install, two-year-old TXT and JSON survive relaunch')
 
+    # Manual automation: a single '#' line belongs only to notify-bird- TXT.
+    sender_file = drop/'notify-bird-微信-合成发件人-20261215013000.txt'
+    other_file = drop/'notify-bird-示例来源--20261215013000-2.txt'
+    waiting = drop/'notify-bird-尚未完整.txt'
+    fixture = '微信\n临时标题\n合成发件人\n合成正文甲\n合成正文乙\n#'
+    fixed = int(time.time())-2
+    sender_file.write_text(fixture, encoding='utf8')
+    os.utime(sender_file,(fixed,fixed))
+    other_file.write_text('示例来源\n标题\n\n完全独立的通知。\n#',encoding='utf8')
+    waiting.write_text('QQ\n模拟群聊\n合成发件人\n未写完',encoding='utf8')
+    launch()
+    wait_for(lambda: not sender_file.exists() and not other_file.exists())
+    assert count() == len(events)+136 and waiting.exists() and unrelated.exists()
+    stop()
+    sender_file.write_text(fixture,encoding='utf8')
+    os.utime(sender_file,(fixed,fixed))
+    launch()
+    wait_for(lambda: not sender_file.exists())
+    assert count()==len(events)+136 and waiting.exists()
+    stop()
+    for candidate in db.parent.glob('inbox.sqlite3*'):
+        assert all(word.encode() not in candidate.read_bytes() for word in ('合成发件人','临时标题','合成正文乙',sender_file.name))
+    print('PASS: notify-bird four-field TXT cold import, incomplete retained, duplicate replay and no sender or filename plaintext in SQLite')
+
 
 def main():
     os.umask(0o077)
@@ -163,10 +187,10 @@ def main():
         assert info['CFBundleIdentifier']==BUNDLE and info['UIFileSharingEnabled'] and info['LSSupportsOpeningDocumentsInPlace']
         assert not any(k in info for k in ['CFBundleURLTypes','UIBackgroundModes','NSAppTransportSecurity'])
         assert info['CFBundleDisplayName']==info['CFBundleName']=='知更鸟'
-        assert info['CFBundleShortVersionString']=='1.0' and info['CFBundleVersion']=='1' and info['NSFaceIDUsageDescription']
+        assert info['CFBundleShortVersionString']=='1.1' and info['CFBundleVersion']=='2' and info['NSFaceIDUsageDescription']
         assert (app/'Collection.shortcut').read_bytes()==(ROOT/'ios/Local/Collection.shortcut').read_bytes()
         assert b'SaveLocalNotice' in (app/'Metadata.appintents/extract.actionsdata').read_bytes()
-        print('PASS: 知更鸟 1.0 (1), app metadata, shortcut and intent')
+        print('PASS: 知更鸟 1.1 (2), app metadata, shortcut and intent')
         runtimes=json.loads(sim('list','runtimes','-j'))['runtimes']
         choices=[r for r in runtimes if r['isAvailable'] and '.iOS-' in r['identifier'] and int(r['version'].split('.')[0])>=17]
         if not choices:
