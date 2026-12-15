@@ -49,7 +49,6 @@ final class LocalStore: ObservableObject {
     @Published private(set) var model: ModelChoice?
     @Published private(set) var ready = false
     @Published private(set) var lastImport: LocalDrop.Outcome?
-    @Published private(set) var lastScan: Date?
     @Published private(set) var today = InboxDay.number()
     @Published var issue: String?
     @Published var tab = 0
@@ -63,7 +62,6 @@ final class LocalStore: ObservableObject {
     private var watching = false
     private var retry = IntakeRetry()
     private var retryJob: Task<Void, Never>?
-    @Published private(set) var retryDelay: Int?
     @Published private(set) var scanError = false
 
     func pauseIntake() {
@@ -72,30 +70,34 @@ final class LocalStore: ObservableObject {
     }
     private func stopRetry() {
         retryJob?.cancel(); retryJob = nil
-        retryDelay = nil; retry = IntakeRetry()
+        retry = IntakeRetry()
     }
     private func scheduleRetry(_ needed: Bool) {
         guard needed, watching else { stopRetry(); return }
         guard retryJob == nil, let delay = retry.next(needed: true) else { return }
-        retryDelay = delay
         retryJob = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, self.watching, !Task.isCancelled else { return }
-            self.retryJob = nil; self.retryDelay = nil
+            self.retryJob = nil
             await self.load(automatic: true)
         }
-    }
-    func trial(_ value: CaptureTrial?) async {
-        do { try await library.setTrial(value); await load(scan: false) }
-        catch { issue = Self.message(error) }
     }
     func discard(_ problem: LocalDrop.Problem) async {
         do { try await library.discard(problem); await load() }
         catch { await load(); issue = "文件已改变或无法删除，请重新检查。" }
     }
-    func checkSamples(_ count: Int) async throws {
-        do { try await library.selfCheck(count: count); await load() }
-        catch { await load(); throw error }
+    enum CheckStatus: Equatable {
+        case idle, running, passed(Date), failed(String)
+    }
+    @Published private(set) var checkStatus = CheckStatus.idle
+    func checkSamples() async {
+        guard ready, checkStatus != .running else { return }
+        checkStatus = .running
+        do {
+            try await library.selfCheck(count: 100)
+            checkStatus = .passed(.now)
+        } catch { checkStatus = .failed(Self.message(error)) }
+        await load(scan: false)
     }
 
     func releaseCache(lock: Bool = false) {
@@ -121,7 +123,7 @@ final class LocalStore: ObservableObject {
             guard !locked else { return }
             if scan {
                 scanError = page.issue == .storage
-                if !scanError { lastImport = page.outcome; lastScan = page.overview.intake.lastCheck }
+                if !scanError { lastImport = page.outcome }
                 scheduleRetry(scanError || page.outcome.retryable)
             }
             guard refreshID == id else { return }
@@ -188,7 +190,7 @@ final class LocalStore: ObservableObject {
         do {
             runner.stop(reset: true)
             try await library.clear()
-            stopRetry(); lastImport = nil; lastScan = nil; scanError = false
+            stopRetry(); lastImport = nil; scanError = false; checkStatus = .idle; tab = 0
             await load(scan: false)
         } catch { issue = Self.message(error) }
     }
@@ -217,6 +219,10 @@ struct NotifyBirdApp: App {
             Group {
                 if security.locked {
                     UnlockInbox()
+                } else if !store.ready && !store.scanError {
+                    ProgressView()
+                } else if !store.data.intake.hasCollected {
+                    NavigationStack { CaptureGuide(firstRun: true) }
                 } else {
                     TabView(selection: $store.tab) {
                         GroupsView().tabItem { Label("分组", systemImage: "rectangle.stack") }.tag(0)
@@ -402,14 +408,9 @@ private struct GroupsView: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                     .listRowBackground(Color.clear)
                 if store.scanError || (store.lastImport?.failed ?? 0) > 0 {
-                    NavigationLink { IntakeDiagnostics() } label: {
-                        Label(store.scanError ? "无法检查收集目录" : "\(store.lastImport?.failed ?? 0) 个文件未处理，查看原因", systemImage: "exclamationmark.triangle")
+                    NavigationLink { CollectionIssues() } label: {
+                        Label(store.scanError ? "暂时无法收集，轻点重试" : "收集遇到问题，查看原因", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange).font(.footnote)
-                    }
-                }
-                if let trial = store.data.intake.trial {
-                    NavigationLink { IntakeDiagnostics() } label: {
-                        Label("通知验收 · \(store.data.progress.unique.count)/\(trial.goal) 条", systemImage: "checklist")
                     }
                 }
                 if !pinned.isEmpty {
@@ -426,7 +427,7 @@ private struct GroupsView: View {
                         ContentUnavailableView(query.trimmed.isEmpty ? "暂无消息" : "未找到匹配的消息", systemImage: "tray",
                             description: Text(query.trimmed.isEmpty ? "收到通知后会在这里显示。" : "请更换搜索词，或清空搜索框。"))
                         if store.data.total == 0 {
-                            NavigationLink { CaptureGuide() } label: { Label("本机收集指南", systemImage: "bolt.circle") }
+                            NavigationLink { CaptureGuide() } label: { Label("配置快捷指令", systemImage: "bolt.circle") }
                         }
                     }
                 } header: {
@@ -441,7 +442,7 @@ private struct GroupsView: View {
             .task(id: ticket) { await update(ticket) }
             .task(id: PageRequest(revision: store.data.scope.reset, key: String(store.data.apps))) {
                 do {
-                    let names = try await store.library.sources().apps.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+                    let names = try await store.library.sourceApps().sorted { $0.localizedStandardCompare($1) == .orderedAscending }
                     guard !Task.isCancelled else { return }
                     sources = names
                     if let app, !names.contains(app) { self.app = nil }

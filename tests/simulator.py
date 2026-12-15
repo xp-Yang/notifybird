@@ -188,10 +188,12 @@ def main():
         assert not any(k in info for k in ['CFBundleURLTypes','UIBackgroundModes'])
         assert info['NSAppTransportSecurity']['NSAllowsArbitraryLoads'] and info['NSLocalNetworkUsageDescription']
         assert info['CFBundleDisplayName']==info['CFBundleName']=='知更鸟'
-        assert info['CFBundleShortVersionString']=='1.2' and info['CFBundleVersion']=='5' and info['NSFaceIDUsageDescription']
-        assert (app/'Collection.shortcut').read_bytes()==(ROOT/'ios/Local/Collection.shortcut').read_bytes()
+        assert info['CFBundleShortVersionString']=='1.2.11' and info['CFBundleVersion']=='11' and info['NSFaceIDUsageDescription']
+        assert not any(app.glob('*.shortcut'))
+        share_url = b'https://www.icloud.com/shortcuts/dbe45f997cee449bb742e6cdbc8fd490'
+        assert any(share_url in binary.read_bytes() for binary in (app/NAME, app/(NAME+'.debug.dylib')) if binary.is_file())
         assert b'SaveLocalNotice' in (app/'Metadata.appintents/extract.actionsdata').read_bytes()
-        print('PASS: 知更鸟 1.2 (5), app metadata, shortcut and intent')
+        print('PASS: 知更鸟 1.2.11, direct iCloud link, no bundled shortcut and intent')
         runtimes=json.loads(sim('list','runtimes','-j'))['runtimes']
         choices=[r for r in runtimes if r['isAvailable'] and '.iOS-' in r['identifier'] and int(r['version'].split('.')[0])>=17]
         if not choices:

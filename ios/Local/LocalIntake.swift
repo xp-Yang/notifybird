@@ -1,87 +1,35 @@
 import Foundation
 import Darwin
 
-enum SetupSample {
-    static let app = "知更鸟配置测试"
-    static let title = "验证文件通道"
-    static func input(_ token: String) -> String { "\(app)\n\(title)\n\(token)" }
-    static func random() -> String { String((0..<12).map { _ in "ABCDEFGHJKLMNPQRSTUVWXYZ".randomElement()! }) }
-}
-
-// Only aggregate activity and random trial markers are persisted. Never record
-// file paths, notification contents or application names in diagnostic history.
+// The receipt is independent of today's counts and of individual message retention.
+// Optional so logs from installations predating the first-run guide still decode.
 struct IntakeLog: Equatable, Codable {
-    struct Receipt: Codable, Equatable {
-        let date: Date
-        let imported, duplicate, failed: Int
-    }
     var day: Int?
     var files = 0, actions = 0
-    var lastFile: Date?
-    var lastAction: Date?
-    var lastCheck: Date?
-    var latestBatch: Receipt?
-    var setupToken: String?
-    var setupStarted: Date?
-    var setupVerified: Date?
-    var trial: CaptureTrial?
+    var processed: Int { files + actions }
     var probe: ProbeResult?
+    private var firstCapture: Bool?
+    var hasCollected: Bool { firstCapture == true }
+
+    mutating func recordCapture() { firstCapture = true }
 
     mutating func prune(_ now: Date) {
+        if processed > 0 { recordCapture() }
         let today = InboxDay.number(now)
         if day != today { files = 0; actions = 0; day = today }
         // Only anonymous diagnostics have a fixed lifetime. This never
         // touches a notification, a saved reading or a retention preference.
         let cutoff = InboxDay.start(today - 29)
-        if let lastFile, lastFile < cutoff { self.lastFile = nil }
-        if let lastAction, lastAction < cutoff { self.lastAction = nil }
-        if let lastCheck, lastCheck < cutoff { self.lastCheck = nil }
-        if let latestBatch, latestBatch.date < cutoff { self.latestBatch = nil }
         if let probe, probe.date < cutoff { self.probe = nil }
-        if let setupStarted, now.timeIntervalSince(setupStarted) > 3600 {
-            self.setupStarted = nil; setupToken = nil
-        }
-        if let setupVerified, setupVerified < cutoff { self.setupVerified = nil }
-        if let trial, trial.start < cutoff { self.trial = nil }
     }
     mutating func accept(_ source: EntrySource, at date: Date) {
         prune(date)
         switch source {
-        case .archive: break
-        case .file: files += 1; lastFile = date
-        case .shortcut: actions += 1; lastAction = date
+        case .archive: return
+        case .file: files += 1
+        case .shortcut: actions += 1
         }
-    }
-}
-
-// End-to-end checks count messages users can actually find in the inbox. A
-// restored archive or built-in synthetic probe is not proof of automatic receipt.
-struct CaptureTrial: Equatable, Codable {
-    let start: Date
-    let token: String
-    let goal: Int
-    init(goal: Int, start: Date = .now) {
-        self.start = start
-        self.goal = [3, 10, 100].contains(goal) ? goal : 3
-        token = String((0..<5).map { _ in "ABCDEFGHJKLMNPQRSTUVWXYZ".randomElement()! })
-    }
-    var prefix: String { "知更鸟验收-\(token)-" }
-    func text(_ index: Int) -> String { prefix + String(index) }
-    struct Progress {
-        var unique = Set<Int>()
-        var files = 0, direct = 0
-        var duplicates: Int { files + direct - unique.count }
-    }
-    func include(_ e: Entry, in result: inout Progress) {
-        guard e.source.automatic, e.date >= start.addingTimeInterval(-1) else { return }
-        let body = e.body.trimmed
-        guard let range = body.range(of: prefix, options: .backwards) else { return }
-        let leading = body[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard leading.isEmpty || leading.hasSuffix(":") || leading.hasSuffix("：") else { return }
-        let number = String(body[range.upperBound...])
-        guard let i = Int(number), (1...goal).contains(i), number == String(i) else { return }
-        result.unique.insert(i)
-        if e.source == .file { result.files += 1 } else { result.direct += 1 }
+        recordCapture()
     }
 }
 
@@ -117,7 +65,7 @@ struct ProbeResult: Codable, Equatable {
 }
 
 enum DropError: Error, Equatable {
-    case incomplete, invalidText, noNotification, invalidJSON, expiredTest, template, oversized, expired, future, conflict, storage, cleanup
+    case incomplete, invalidText, noNotification, invalidJSON, template, oversized, expired, future, conflict, storage, cleanup
     var retryable: Bool {
         switch self {
         case .incomplete, .invalidJSON, .invalidText, .storage, .cleanup: return true
@@ -130,7 +78,6 @@ enum DropError: Error, Equatable {
         case .noNotification: return "没有收到通知正文。若点了播放键，改用真实通知触发；若由通知触发，检查正文变量是否能提供文本。"
         case .invalidText: return "请检查 UTF-8 编码、应用名和正文"
         case .invalidJSON: return "JSON 格式或事件字段不符合 v1 规范"
-        case .expiredTest: return "测试已过期，请重新测试。"
         case .template: return "请替换占位符，使用模板时勿重复加结束标记"
         case .oversized: return "文件超过 140 KB，或字段超出长度限制"
         case .expired: return "通知超出所选保留期限，文件仍在待导入目录。可在设置中延长保留期限后重试。"
@@ -139,25 +86,6 @@ enum DropError: Error, Equatable {
         case .storage: return "读写失败，请检查权限、解锁状态和剩余空间"
         case .cleanup: return "已入库或去重，暂存文件未能移除"
         }
-    }
-}
-
-// The first field of every text format is always supplied
-// by the trigger (or explicitly set by the owner of a single-app automation).
-struct CaptureText {
-    var dynamic = true
-    var separate = true
-    var fixed = ""
-    var valid: Bool {
-        dynamic || (!fixed.trimmed.isEmpty && !["[应用名称]", "[App]"].contains(fixed.trimmed) && fixed.unicodeScalars.count <= 128 && !fixed.contains(where: \.isNewline))
-    }
-    var senderTemplate: String {
-        (dynamic ? "[App]" : fixed.trimmed) + "\n[标题]\n[发件人]\n[正文]\n#"
-    }
-    func template(manual: Bool) -> String {
-        let app = dynamic ? "[应用名称]" : fixed.trimmed
-        let fields = separate ? "[通知标题]\n[通知正文]" : "[通知文本]"
-        return app + "\n" + fields + (manual ? "\n#知更鸟结束" : "")
     }
 }
 
@@ -188,9 +116,6 @@ struct LocalDrop {
         var failed: Int { problems.count }
         var total: Int { imported + duplicate + failed + probes }
         var retryable: Bool { problems.contains { $0.reason.retryable } }
-        func receipt(at date: Date) -> IntakeLog.Receipt {
-            .init(date: date, imported: imported, duplicate: duplicate, failed: failed)
-        }
     }
     private func candidates() throws -> [URL] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
@@ -232,16 +157,14 @@ struct LocalDrop {
         try coordinate(url) { target in
             guard fingerprint(target) == problem.fingerprint else { throw LocalIssue.stale }
             // If the writer has finished or the reason changed, refuse the old confirmation.
-            if problem.reason != .expiredTest {
-                do {
-                    let decoded = try decode(target, now: now)
-                    if let vault, try !vault.retention().includes(decoded.item.day, today: InboxDay.number(now)) {
-                        throw DropError.expired
-                    }
-                    throw LocalIssue.stale
+            do {
+                let decoded = try decode(target, now: now)
+                if let vault, try !vault.retention().includes(decoded.item.day, today: InboxDay.number(now)) {
+                    throw DropError.expired
                 }
-                catch let issue as DropError { guard issue == problem.reason else { throw LocalIssue.stale } }
+                throw LocalIssue.stale
             }
+            catch let issue as DropError { guard issue == problem.reason else { throw LocalIssue.stale } }
             guard fingerprint(target) == problem.fingerprint else { throw LocalIssue.stale }
             try FileManager.default.removeItem(at: target)
         }
@@ -363,7 +286,7 @@ struct LocalDrop {
                         guard fingerprint(target) == stamp, try read(target) == decoded.bytes else { throw DropError.cleanup }
                         try FileManager.default.removeItem(at: target)
                     } catch { throw DropError.cleanup }
-                    if probe != nil || item.app == SetupSample.app && item.title == SetupSample.title { result.probes += 1 }
+                    if probe != nil { result.probes += 1 }
                     else if inserted { result.imported += 1 }
                     else { result.duplicate += 1 }
                 }
@@ -372,13 +295,11 @@ struct LocalDrop {
                 switch error {
                 case let drop as DropError: reason = drop
                 case LocalIssue.conflict: reason = .conflict
-                case LocalIssue.stale: reason = .expiredTest
                 default: reason = .storage
                 }
                 result.problems.append(Problem(name: url.lastPathComponent, reason: reason, fingerprint: stamp))
             }
         }
-        try vault.scanned(result, now: now)
         return result
     }
     func collect(into vault: LocalVault, now: Date = .now) throws -> Outcome {

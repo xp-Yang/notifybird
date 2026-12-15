@@ -71,8 +71,6 @@ actor LocalLibrary {
         try drop().selfCheck(into: vault(), count: count)
     }
     func discard(_ problem: LocalDrop.Problem) throws { try drop().remove(problem, vault: vault()) }
-    func startSetup(_ token: String) throws { try vault().startSetup(token) }
-    func setTrial(_ trial: CaptureTrial?) throws { try vault().setTrial(trial) }
     func add(_ entry: Entry) throws { try vault().add(entry) }
     func refresh(importFiles: Bool) throws -> InboxPage {
         let db = try vault()
@@ -130,7 +128,7 @@ actor LocalLibrary {
         return try page.plan(mode, watched: Set(vault().cachedOverview?.page.watched.map(\.id) ?? []))
     }
     func detail(_ group: String) throws -> [Entry] { try vault().detail(group) }
-    func sources() throws -> SourceSummary { try vault().sources() }
+    func sourceApps() throws -> [String] { try vault().sourceApps() }
     func preview(_ policy: Retention) throws -> RetentionChange { try vault().preview(policy) }
     func importArchive(_ items: [Entry], digest: String) throws -> ArchiveReceipt {
         try vault().importArchive(items, digest: digest)

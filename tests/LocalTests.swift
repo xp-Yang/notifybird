@@ -79,7 +79,8 @@ private actor ModelSpy {
         try sourceFields(dir)
         try senderEnvelope(dir)
         try reusedSlots(dir)
-        try acceptance(dir)
+        try intakeChecks(dir)
+        try firstCapture(dir)
         try persistence(dir)
         try replacement(dir)
         try retention(dir)
@@ -144,14 +145,7 @@ private actor ModelSpy {
     }
 
     static func sourceFields(_ dir: URL) throws {
-        var form = CaptureText()
-        require(form.valid && form.template(manual: false) == "[应用名称]\n[通知标题]\n[通知正文]")
-        let format = form.template(manual: true)
-        require(format == form.template(manual: false) + "\n#知更鸟结束")
-        form.dynamic = false
-        require(!form.valid)
-        form.fixed = "单一来源"; form.separate = false
-        require(form.valid && form.template(manual: false) == "单一来源\n[通知文本]")
+        let format = "[应用名称]\n[通知标题]\n[通知正文]\n#知更鸟结束"
         let path = dir.appendingPathComponent("origin.db"), key = SymmetricKey(size: .bits256)
         let db = try LocalVault(url: path, key: key)
         let folder = try LocalVault.folder(dir.appendingPathComponent("sources", isDirectory: true))
@@ -174,15 +168,12 @@ private actor ModelSpy {
         let two = entries.filter { $0.body == article }
         require(Set(two.map(\.app)) == ["独立资讯","微信"] && Set(two.map(\.thread)).count == 2)
         require(entries.contains { $0.sender == "独立资讯" && $0.title.isEmpty && $0.body == "第一段\n第二段" })
-        let sources = try db.sources()
-        require(sources.apps["独立资讯"]?.count == 2 && sources.apps["微信"]?.count == 1)
+        require(try db.sourceApps().sorted() == ["独立资讯", "微信"].sorted())
         require(try Entry.parse(app: "独立资讯", notification: "微信\n" + article, source: .shortcut).app == "独立资讯")
-        print("PASS: dynamic source default, app/title/body, same content in two apps, empty title, multiline body, template mode and missed placeholders")
+        print("PASS: app/title/body, same content in two apps, empty title, multiline body and missed placeholders")
     }
 
     static func senderEnvelope(_ dir: URL) throws {
-        let template = CaptureText().senderTemplate
-        require(template == "[App]\n[标题]\n[发件人]\n[正文]\n#")
         let path = dir.appendingPathComponent("sender.db")
         let db = try LocalVault(url: path, key: SymmetricKey(size: .bits256))
         let folder = try LocalVault.folder(dir.appendingPathComponent("sender-drop", isDirectory: true))
@@ -197,7 +188,7 @@ private actor ModelSpy {
         let name = "notify-bird-微信-样例甲-乙-2026年12月15日 13.30-2.txt"
         let text = "\u{feff}微信\r\n合成讨论组\r\n样例甲-乙\r\n请确认时间。\r\n#\r\n下一段内容。\r\n#\r\n"
         try stage(name, text)
-        try stage("notify-bird-文件名不作来源-1.txt", "币界网\n合成讨论组\n样例甲-乙\n关于微信的消息。\n#")
+        try stage("notify-bird-文件名不作来源-1215173040123.txt", "币界网\n合成讨论组\n样例甲-乙\n关于微信的消息。\n#")
         try stage("notify-bird-2.txt", "QQ\n群组\n独立发件人\n其他前缀：请确认评审时间。\n#")
         try stage("notify-bird-3.txt", "QQ\n群组\n\n回退发件人：补充原文。\n#")
         try stage("notify-bird-4.TXT", "Discord\n备用标题\n\n需要单独保留。\n#")
@@ -358,39 +349,34 @@ private actor ModelSpy {
         print("PASS: reused TXT slots, matching timestamps, repeat text, file IDs/readings, replays and retained code inputs")
     }
 
-    static func acceptance(_ dir: URL) throws {
+    static func intakeChecks(_ dir: URL) throws {
         let key = SymmetricKey(size: .bits256)
         let path = dir.appendingPathComponent("collection.sqlite3")
         let folder = try LocalVault.folder(dir.appendingPathComponent("run", isDirectory: true))
         let drop = LocalDrop(folder: folder)
         let vault = try LocalVault(url: path, key: key)
-        let now = Date.now
-        let round = CaptureTrial(goal: 3, start: now)
-        try vault.setTrial(round)
-        let token = SetupSample.random()
-        try vault.startSetup(token)
-        let template = folder.appendingPathComponent("知更鸟-121111111-121113333.txt")
-        try Data((SetupSample.input(token) + "\n#知更鸟结束").utf8).write(to: template)
-        let setup = try drop.collect(into: vault)
-        require(setup.probes == 1 && setup.failed == 0)
-        require(try vault.snapshot().intake.setupVerified != nil)
+        let unavailable = LocalDrop(folder: dir.appendingPathComponent("unavailable"))
+        rejects { try unavailable.selfCheck(into: vault, count: 100) }
         try drop.selfCheck(into: vault, count: 100)
         let first = try vault.snapshot()
-        require(first.intake.probe?.indices.count == 100 && first.entries.isEmpty && first.intake.files == 0)
+        require(first.intake.probe?.indices.count == 100 && first.entries.isEmpty && first.intake.processed == 0)
+        require(!first.intake.hasCollected)
         let a = folder.appendingPathComponent("知更鸟-a.txt"), b = folder.appendingPathComponent("知更鸟-b.txt")
         try Data("微信\n未完成".utf8).write(to: a)
         try Data("[应用名称]\n[通知文本]\n#知更鸟结束".utf8).write(to: b)
         let initial = try drop.collect(into: vault)
         require(initial.failed == 2 && initial.problems.map(\.reason) == [.incomplete, .template])
+        require(try !vault.overview().intake.hasCollected)
         var retries = IntakeRetry()
         require((0..<6).compactMap { _ in retries.next(needed: initial.retryable) } == [1,3,10])
         require(retries.next(needed: false) == nil && retries.next(needed: true) == 1)
         try drop.remove(initial.problems[1])
-        let complete = Data(("微信\n朋友\n" + round.text(1) + "\n#知更鸟结束").utf8)
+        let complete = Data("微信\n朋友\n下午开会\n#知更鸟结束".utf8)
         try complete.write(to: a, options: .atomic)
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: ceil(now.timeIntervalSince1970))], ofItemAtPath: a.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: ceil(Date.now.timeIntervalSince1970))], ofItemAtPath: a.path)
         rejects { try drop.remove(initial.problems[0]) }
         require(try drop.collect(into: vault).imported == 1)
+        require(try vault.overview().intake.hasCollected)
         let collected = try vault.snapshot().entries[0]
         try complete.write(to: a)
         try FileManager.default.setAttributes([.modificationDate: collected.date], ofItemAtPath: a.path)
@@ -398,19 +384,46 @@ private actor ModelSpy {
         try drop.collect(into: vault).problems.forEach { _ in fatalError() }
         let later = try LocalVault(url: path, key: key)
         for (i, source) in [(1, EntrySource.shortcut), (2, .shortcut), (3, .archive)] {
-            try later.add(Entry.make(app: "QQ", title: "朋友", body: "朋友：" + round.text(i), source: source))
+            try later.add(Entry.make(app: "QQ", title: "朋友", body: "合成消息 \(i)", source: source))
         }
         let summary = try later.snapshot()
-        let progress = try later.overview().progress
-        require(summary.intake.trial == round && summary.intake.latestBatch?.duplicate == 1)
-        require(summary.intake.lastFile != nil && summary.intake.files == 1 && summary.intake.actions == 2)
-        require(progress.unique == [1,2] && progress.duplicates == 1 && progress.files == 1 && progress.direct == 2)
+        require(summary.intake.processed == 3)
+        var tomorrow = summary.intake
+        tomorrow.prune(InboxDay.start(InboxDay.number() + 1))
+        require(tomorrow.processed == 0)
         let raw = try Data(contentsOf: path)
-        for literal in [token, round.token, "知更鸟-a.txt", "朋友"] { require(raw.range(of: Data(literal.utf8)) == nil) }
+        for literal in ["知更鸟-a.txt", "朋友"] { require(raw.range(of: Data(literal.utf8)) == nil) }
         try later.clear()
         let reset = try later.snapshot().intake
-        require(reset.lastFile == nil && reset.trial == nil && reset.probe == nil && reset.latestBatch == nil)
-        print("PASS: template test token, 100 encrypted probes, retry cap, stale deletion protection, automatic-vs-archive counts and durable encrypted diagnostics")
+        require(reset.processed == 0 && reset.probe == nil)
+        print("PASS: 100 encrypted probes, retry cap, stale deletion protection, automatic-vs-archive counts and durable encrypted diagnostics")
+    }
+
+    static func firstCapture(_ dir: URL) throws {
+        let path = dir.appendingPathComponent("first-capture.db"), key = SymmetricKey(size: .bits256)
+        let db = try LocalVault(url: path, key: key)
+        require(try !db.overview().intake.hasCollected)
+        try db.add(Entry.make(app: "示例", title: "归档", body: "仅归档", source: .archive))
+        require(try !db.overview().intake.hasCollected)
+        let notice = try Entry.make(app: "示例", title: "首次", body: "合成通知", source: .shortcut)
+        try db.add(notice)
+        require(try db.overview().intake.hasCollected)
+        try db.delete(notice.id)
+        let reopened = try LocalVault(url: path, key: key)
+        let next = try reopened.overview(today: InboxDay.number() + 1)
+        require(next.latest == nil && next.intake.processed == 0 && next.intake.hasCollected)
+        try reopened.clear()
+        require(try !reopened.overview().intake.hasCollected)
+
+        // A pre-guide inbox may have ordinary entries but no first-capture flag.
+        try reopened.add(notice)
+        let old = try JSONDecoder().decode(IntakeLog.self, from: Data(#"{"files":0,"actions":0}"#.utf8))
+        try reopened.save(old)
+        let upgraded = try LocalVault(url: path, key: key)
+        require(try upgraded.overview().intake.hasCollected)
+        try upgraded.delete(notice.id)
+        require(try upgraded.overview().intake.hasCollected)
+        print("PASS: first capture gate, archive exclusion, direct save, deletion, next day, restart, clear and prior inbox")
     }
 
     static func persistence(_ dir: URL) throws {
@@ -613,7 +626,6 @@ private actor ModelSpy {
         let key = SymmetricKey(size: .bits256), path = dir.appendingPathComponent("indexed.db")
         let db = try LocalVault(url: path, key: key)
         let now = InboxDay.start(InboxDay.number()).addingTimeInterval(1)
-        let trial = CaptureTrial(goal: 3, start: now)
         var rows = [Entry]()
         for i in 0..<650 {
             let contact = i < 135 ? "单独会话" : "小组\(i % 45)"
@@ -623,8 +635,7 @@ private actor ModelSpy {
                                        date: stamp, id: "v1-test-\(i)"))
         }
         _ = try db.importArchive(rows.reversed(), digest: "synthetic")
-        try db.setTrial(trial)
-        let file = try Entry.make(app: "测试来源", title: "收集", body: trial.text(1), source: .file, date: now)
+        let file = try Entry.make(app: "测试来源", title: "收集", body: "普通通知", source: .file, date: now)
         try db.add(file, at: now)
         rows.append(file)
         rows.sort { ($0.date, $0.id) > ($1.date, $1.id) }
@@ -632,22 +643,17 @@ private actor ModelSpy {
         let baseline = db.contentDecryptions, first = try db.overview()
         require(db.contentDecryptions - baseline <= 42 && first.total == rows.count)
         require(first.earliest == InboxDay.number(now) - 400 && first.apps == 1 && first.threads == 47)
-        require(first.latest == file && first.progress.files == 1 && first.progress.unique == [1])
+        require(first.latest == file && first.intake.processed == 1)
         let n = db.contentDecryptions
-        try db.scanned(LocalDrop.Outcome(), now: now)
         let again = try db.overview()
-        require(again.revision == first.revision && again.intake.lastCheck == now && db.contentDecryptions == n)
+        require(again.revision == first.revision && db.contentDecryptions == n)
         let extra = try db.groups(after: Position(first.groups.last!.first))
         let all = first.groups + extra
         let expected = Dictionary(grouping: rows, by: \.thread)
         require(all.count == first.threads && Set(all.map(\.id)).count == all.count)
         require(all.map(\.first) == rows.filter { expected[$0.thread]?.first == $0 })
         require(all.allSatisfy { $0.count == expected[$0.id]?.count })
-        let sources = try db.sources()
-        require(sources.apps["测试来源"]?.count == rows.count)
-        let counts = Dictionary(grouping: rows, by: \.kind)
-        let categories = Kind.allCases.compactMap { kind in counts[kind].map { "\(kind.rawValue) \($0.count) 条" } }
-        require(sources.overview == categories.joined(separator: " · "))
+        require(try db.sourceApps() == ["测试来源"])
         let thread = all.first { $0.first.sender == "单独会话" }!.id
         var items = [Entry]()
         while items.count < 135 {
@@ -671,7 +677,7 @@ private actor ModelSpy {
         require(try db.messages(thread: thread).first == items[1] && db.messageCount(thread) == 134)
         try db.delete(file.id)
         let changed = try db.overview()
-        require(changed.total == rows.count - 2 && changed.latest == nil && changed.progress.unique.isEmpty)
+        require(changed.total == rows.count - 2 && changed.latest == nil)
         let external = try LocalVault(url: path, key: key)
         let sampleCode = try Entry.make(app: "隐私样例", title: "验证码", body: "验证码 123456", source: .file, date: now)
         try external.add(sampleCode, at: now)
@@ -687,7 +693,7 @@ private actor ModelSpy {
         try db.clear()
         let empty = try db.overview()
         require(empty.total == 0 && empty.apps == 0 && empty.threads == 0 && empty.groups.isEmpty)
-        print("PASS: cold/warm decode bounds, keyset ties, grouped counts, search, automatic trials, external changes, expiry and reset")
+        print("PASS: cold/warm decode bounds, keyset ties, grouped counts, search, latest collected message, external changes, expiry and reset")
     }
 
     static func indexedReadings(_ dir: URL) throws {
@@ -859,7 +865,7 @@ private actor ModelSpy {
         }
         let page = try await library.refresh(importFiles:false).overview
         require(page.groups.allSatisfy { $0.first.app == other })
-        require(try await Set(library.sources().apps.keys) == [app,other])
+        require(try await Set(library.sourceApps()) == [app,other])
         require(try await library.groupCount(app:app) == 52)
         let first = try await library.groups(after:nil, app:app)
         let second = try await library.groups(after:Position(first.last!.first), app:app)

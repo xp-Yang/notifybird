@@ -1,17 +1,17 @@
-"""Create an optional, portable Shortcuts template. No app-group or host URLs.
+"""Build a fresh, empty notification shortcut on macOS (requires Shortcuts signing).
 
-Run on a Mac with Shortcuts signing available. Only this fixed, empty workflow
-is submitted for Apple signing. The workflow has no network actions. A target
-folder MUST be explicitly chosen on the iPhone, never copied from a Mac.
+Supply the shipping app's bundle ID to target its local Documents container.
+No user shortcut, device bookmark or application selections are used as input.
 """
+import argparse
+import re
 from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
 import uuid
-import sys
 
-NAME = '知更鸟收集'
+NAME = '知更鸟'
 
 
 def action(kind, **params):
@@ -35,40 +35,66 @@ def text(value, *attachments):
         'WFSerializationType': 'WFTextTokenString'}
 
 
-def workflow():
-    # The source is deliberately passed by the automation rather than inferred
-    # from potentially private free text. A Text action supplies two lines.
-    comment = action('comment', WFCommentActionText='自动化中先建“文本”：第一行应用名称，第二行本次通知，再传给本指令。文件名自动附加毫秒时间戳和随机数。首次用无隐私文字测试，最后一个动作选择“我的 iPhone / 知更鸟 / 待导入”，不要用 iCloud。确认后关掉每次询问和覆盖。')
-    contents = action('gettext', WFTextActionText=text('\ufffc\n#知更鸟结束', {'Type': 'ExtensionInput'}))
-    rand = action('number.random', WFRandomNumberMinimum=100000000, WFRandomNumberMaximum=999999999)
-    current = action('date', WFDateActionMode='Current Date')
-    stamp = action('format.date', WFInput=var(ref(current,'日期')),
-                   WFDateFormatStyle='Custom', WFDateFormat='yyyyMMddHHmmssSSS')
-    rename = action('setitemname', WFInput=var(ref(contents,'文本')),
-                    WFName=text('知更鸟-\ufffc-\ufffc.txt',ref(stamp,'格式化后的日期'),ref(rand,'随机数')),
-                    WFDontIncludeFileExtension=False)
-    save = action('documentpicker.save', WFInput=var(ref(rename,'已重命名的项目')),
-                  WFAskWhereToSave=True, WFOverwrite=False)
-    return {'WFWorkflowActions':[comment,contents,current,stamp,rand,rename,save],
-            'WFWorkflowClientVersion':'2600.0.0', 'WFWorkflowMinimumClientVersion':900,
-            'WFWorkflowMinimumClientVersionString':'900','WFWorkflowHasShortcutInputVariables':True,
-            'WFWorkflowHasOutputFallback':False,'WFWorkflowInputContentItemClasses':['WFStringContentItem'],
-            'WFWorkflowOutputContentItemClasses':[],'WFWorkflowImportQuestions':[],
-            'WFWorkflowTypes':[], 'WFQuickActionSurfaces':[],
-            'WFWorkflowIcon':{'WFWorkflowIconStartColor': 4271458815,'WFWorkflowIconGlyphNumber':59511}}
+def notification(field):
+    return {'Type': 'TriggerOutput', 'TriggerIdentifier': 'WFNotificationTrigger',
+            'Aggrandizements': [{'Type': 'WFPropertyVariableAggrandizement', 'PropertyName': field}]}
 
 
-def build(path):
-    path=Path(path).resolve()
+def workflow(bundle_id):
+    if not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+', bundle_id):
+        raise ValueError('Expected an app bundle identifier')
+    # Keep the trigger inside the shortcut. A new identifier and empty selection
+    # leave the choice of apps and activation to the importing device.
+    trigger = {'WFTriggerIdentifier': 'WFNotificationTrigger', 'WFTriggerUUID': str(uuid.uuid4()).upper(),
+               'WFTriggerSerializedParameters': {
+                   'SelectedApps': [],
+                   'Conditions': {'WFSerializationType': 'WFContentPredicateTableTemplate',
+                                  'Value': {'WFActionParameterFilterPrefix': 1,
+                                            'WFActionParameterFilterTemplates': [],
+                                            'WFContentPredicateBoundedDate': False}}}}
+    contents = action('gettext', WFTextActionText=text('\ufffc\n\ufffc\n\ufffc\n\ufffc\n#',
+                      *(notification(key) for key in ('App', 'Title', 'Sender', 'Body'))))
+    stamp = {'Type': 'CurrentDate', 'Aggrandizements': [
+        {'Type': 'WFDateFormatVariableAggrandizement', 'WFDateFormatStyle': 'Custom',
+         'WFISO8601IncludeTime': False, 'WFDateFormat': 'MMddHHmmssSSS'}]}
+    rename = action('setitemname', WFInput=var(ref(contents, '文本')),
+                    WFName=text('notify-bird-\ufffc-\ufffc-\ufffc.txt', notification('App'), notification('Sender'), stamp))
+    folder = {'filename': '待导入', 'displayName': '待导入', 'fileLocation': {
+        'relativeSubpath': '待导入', 'WFFileLocationType': 'LocalStorage',
+        'fileProviderDomainID': 'com.apple.FileProvider.LocalStorage', 'appContainerBundleIdentifier': bundle_id}}
+    save = action('documentpicker.save', WFInput=var(ref(rename, '重新命名的项目')),
+                  WFAskWhereToSave=False, WFFolder=folder)
+    return {'WFWorkflowActions': [contents, rename, save], 'WFWorkflowTriggers': [trigger],
+            'WFWorkflowClientVersion': '5114.0.8.3', 'WFWorkflowMinimumClientVersion': 1106,
+            'WFWorkflowMinimumClientVersionString': '1106', 'WFWorkflowHasShortcutInputVariables': True,
+            'WFWorkflowHasOutputFallback': False, 'WFWorkflowInputContentItemClasses': [
+                'WFAppContentItem', 'WFAppStoreAppContentItem', 'WFArticleContentItem', 'WFContactContentItem',
+                'WFDateContentItem', 'WFEmailAddressContentItem', 'WFFolderContentItem', 'WFGenericFileContentItem',
+                'WFImageContentItem', 'WFiTunesProductContentItem', 'WFLocationContentItem', 'WFDCMapsLinkContentItem',
+                'WFAVAssetContentItem', 'WFPDFContentItem', 'WFPhoneNumberContentItem', 'WFRichTextContentItem',
+                'WFSafariWebPageContentItem', 'WFStringContentItem', 'WFURLContentItem'],
+            'WFWorkflowOutputContentItemClasses': [], 'WFWorkflowImportQuestions': [],
+            'WFWorkflowTypes': ['WFWorkflowTypeShowInSearch'], 'WFQuickActionSurfaces': [],
+            'WFWorkflowIcon': {'WFWorkflowIconStartColor': -20702977, 'WFWorkflowIconGlyphNumber': 61440}}
+
+
+def build(path, bundle_id):
+    path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Keep the unsigned input beside the destination so system signing can
-    # read it even on machines with sandboxed, process-local temp folders.
     with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-        draft=Path(temp)/(NAME+'.shortcut')
-        draft.write_bytes(plistlib.dumps(workflow(),fmt=plistlib.FMT_BINARY))
-        subprocess.run(['shortcuts','sign','--mode','anyone','--input',str(draft),'--output',str(path)],check=True,timeout=90)
-        assert path.stat().st_size > 0
+        draft = Path(temp) / 'empty.shortcut'
+        draft.write_bytes(plistlib.dumps(workflow(bundle_id), fmt=plistlib.FMT_BINARY))
+        signed = Path(temp) / (NAME + '.shortcut')
+        subprocess.run(['shortcuts', 'sign', '--mode', 'anyone', '--input', str(draft), '--output', str(signed)],
+                       check=True, timeout=90)
+        if not signed.read_bytes().startswith(b'AEA1'):
+            raise ValueError('Expected a signed Apple archive')
+        signed.replace(path)
 
 
 if __name__ == '__main__':
-    build(sys.argv[1] if len(sys.argv)>1 else 'dist/'+NAME+'.shortcut')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bundle-id', required=True)
+    parser.add_argument('output', nargs='?', default='dist/' + NAME + '.shortcut')
+    args = parser.parse_args()
+    build(args.output, args.bundle_id)

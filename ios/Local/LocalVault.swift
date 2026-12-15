@@ -236,29 +236,6 @@ final class LocalVault {
     func save(_ log: IntakeLog) throws {
         try execute("INSERT OR REPLACE INTO intake(id,data) VALUES (1,?)", [.blob(try seal(log, "intake:1"))])
     }
-    func scanned(_ pass: LocalDrop.Outcome, now: Date) throws {
-        try transaction {
-            var log = try intake()
-            log.prune(now)
-            log.lastCheck = now
-            if pass.imported + pass.duplicate > 0 { log.latestBatch = pass.receipt(at: now) }
-            try save(log)
-        }
-    }
-    func startSetup(_ token: String, now: Date = .now) throws {
-        try transaction {
-            var log = try intake()
-            log.setupToken = token; log.setupStarted = now; log.setupVerified = nil
-            try save(log)
-        }
-    }
-    func setTrial(_ value: CaptureTrial?) throws {
-        try transaction {
-            var log = try intake()
-            log.trial = value
-            try save(log)
-        }
-    }
     // Shortcuts can reuse the same path as soon as we remove a file. Identify a
     // TXT *revision*, not a slot in the folder. The tag commits to the original
     // bytes but isn't a guessable plaintext digest in SQLite.
@@ -290,18 +267,6 @@ final class LocalVault {
                 guard try entry(e.id) == e else { throw LocalIssue.storage }
                 try execute("DELETE FROM entry WHERE id=?", [.text(e.id)])
                 log.probe?.indices.insert(probe.index)
-                try save(log)
-                return true
-            }
-            if e.source == .file, e.app == SetupSample.app, e.title == SetupSample.title {
-                var log = try intake()
-                guard let start = log.setupStarted, now.timeIntervalSince(start) <= 3600,
-                      e.body == log.setupToken else { throw LocalIssue.stale }
-                if log.setupVerified != nil { return false }
-                try insert(e)
-                guard try entry(e.id) == e else { throw LocalIssue.storage }
-                try execute("DELETE FROM entry WHERE id=?", [.text(e.id)])
-                log.setupVerified = now
                 try save(log)
                 return true
             }

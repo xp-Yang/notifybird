@@ -19,7 +19,6 @@ struct Overview {
     var watermark = 0
     var retention: Retention = .forever
     var intake = IntakeLog()
-    var progress = CaptureTrial.Progress()
     var total = 0, threads = 0, apps = 0, reports = 0
     var earliest: Int?
     var latest: Entry?
@@ -30,11 +29,6 @@ struct DailyPage {
     var entries: [Entry] = []
     var readings: [String: SavedReading] = [:]
     var failed: Set<String> = []
-}
-struct SourceSummary {
-    struct Source { let count: Int; let date: Date }
-    var apps: [String: Source] = [:]
-    var overview = ""
 }
 struct SearchBatch {
     var next: Position?
@@ -53,9 +47,6 @@ extension LocalVault {
             let prior = log
             log.prune(today == InboxDay.number() ? .now : InboxDay.start(today))
             if log != prior { try save(log) }
-            // A scan updates its diagnostic timestamp, not content. Only skip
-            // page queries if neither local mutations nor another connection
-            // changed the data, and the active trial has not changed.
             var generation: Int64 = -1, external: Int64 = -1, total = 0
             try execute("SELECT generation,messages FROM totals WHERE n=1") {
                 generation = sqlite3_column_int64($0, 0); total = Int(sqlite3_column_int64($0, 1))
@@ -67,7 +58,7 @@ extension LocalVault {
                 // Each immutable insert advances both counters once. A removal,
                 // an unaccounted write, or a gap forces a clean snapshot.
                 let valid = added >= 0 && added <= 2048 && generation - old.generation == Int64(added + pages.writes)
-                    && (external == old.external || added > 0) && old.page.intake.trial == log.trial
+                    && (external == old.external || added > 0)
                 if valid, var hit = try increment(old.page, added: added) {
                     hit.retention = page.retention; hit.intake = log
                     cachedOverview = (generation, external, hit)
@@ -76,15 +67,6 @@ extension LocalVault {
                 releaseCache()
             }
             page.intake = log
-            if let trial = log.trial {
-                try execute("""
-                    SELECT e.id,e.data FROM entry_ix i JOIN entry e ON e.id=i.id
-                    WHERE i.auto=1 AND i.stamp>=?
-                    """, [.real(trial.start.timeIntervalSinceReferenceDate - 1)]) { row in
-                    let item: Entry = try self.decode(row, "entry", cache: false)
-                    trial.include(item, in: &page.progress)
-                }
-            }
             try execute("SELECT messages,threads,apps,reports FROM totals WHERE n=1") { row in
                 page.total = Int(sqlite3_column_int64(row, 0)); page.threads = Int(sqlite3_column_int64(row, 1))
                 page.apps = Int(sqlite3_column_int64(row, 2)); page.reports = Int(sqlite3_column_int64(row, 3))
@@ -93,6 +75,11 @@ extension LocalVault {
             try execute("SELECT id FROM entry_ix WHERE auto=1 ORDER BY stamp DESC,id DESC LIMIT 1") { row in
                 guard let id = sqlite3_column_text(row, 0) else { throw LocalIssue.storage }
                 page.latest = try self.entry(String(cString: id), cache: true)
+            }
+            // A previous install may have a retained automatic entry but no receipt yet.
+            if page.latest != nil && !page.intake.hasCollected {
+                page.intake.recordCapture()
+                try save(page.intake)
             }
             page.groups = try groups()
             page.watched = try watchedGroups()
@@ -171,22 +158,14 @@ extension LocalVault {
         }
         return batch
     }
-    func sources() throws -> SourceSummary {
-        try transaction {
-            var result = SourceSummary()
-            try execute("SELECT e.id,e.data,h.qty FROM head h JOIN entry e ON e.id=h.latest WHERE h.scope=1") { row in
-                let first: Entry = try self.decode(row, "entry")
-                result.apps[first.app] = .init(count: Int(sqlite3_column_int64(row, 2)), date: first.date)
-            }
-            var parts = [String]()
-            for kind in Kind.allCases {
-                try execute("SELECT qty FROM categories WHERE token=?", [.blob(token("kind", kind.rawValue))]) {
-                    parts.append("\(kind.rawValue) \(sqlite3_column_int64($0, 0)) 条")
-                }
-            }
-            result.overview = parts.joined(separator: " · ")
-            return result
+    // The group filter needs one app name per source, independent of pagination.
+    func sourceApps() throws -> [String] {
+        var names = [String]()
+        try execute("SELECT e.id,e.data FROM head h JOIN entry e ON e.id=h.latest WHERE h.scope=1") { row in
+            let latest: Entry = try self.decode(row, "entry")
+            names.append(latest.app)
         }
+        return names
     }
     func preview(_ policy: Retention, today: Int = InboxDay.number()) throws -> RetentionChange {
         try transaction {

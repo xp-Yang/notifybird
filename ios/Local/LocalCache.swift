@@ -165,7 +165,6 @@ extension LocalVault {
             for e in additions {
                 page.earliest = min(page.earliest ?? e.day, e.day)
                 if e.source.automatic && (page.latest.map { Entry.newer(e,$0) } ?? true) { page.latest = e }
-                page.intake.trial?.include(e, in: &page.progress)
             }
         }
         try execute("SELECT threads,apps,reports FROM totals WHERE n=1") { row in
